@@ -69,7 +69,7 @@ pub(crate) fn expression_error(
         fail(db, r, code, &e.to_string())
     }
 }
-fn matches(rule: &Value, code: &str) -> bool {
+pub(crate) fn matches(rule: &Value, code: &str) -> bool {
     rule["ErrorEquals"].as_array().unwrap().iter().any(|e| {
         e == code
             || (code != "States.DataLimitExceeded" && e == "States.ALL")
@@ -91,6 +91,18 @@ pub(crate) fn handle_failure(
             json!({"error":code,"cause":cause}),
         ),
         Some("Parallel") => ("ParallelStateFailed", "", Value::Null),
+        _ if s["Resource"]
+            .as_str()
+            .is_some_and(crate::activity::resource) =>
+        {
+            let (kind, field) =
+                if matches!(code.as_str(), "States.Timeout" | "States.HeartbeatTimeout") {
+                    ("ActivityTimedOut", "activityTimedOutEventDetails")
+                } else {
+                    ("ActivityFailed", "activityFailedEventDetails")
+                };
+            (kind, field, json!({"error":code,"cause":cause}))
+        }
         _ if matches!(code.as_str(), "States.Timeout" | "States.HeartbeatTimeout") => {
             let (resource_type, resource) = resource_names(s);
             (
@@ -181,6 +193,9 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
         fanout::cancel(db, &r.arn)?;
         return Ok(None);
     }
+    if r.phase == "activity" {
+        return fail(db, r, "States.Runtime", "activity is unavailable").map(|_| None);
+    }
     if r.phase == "callback" {
         let error = if r.callback.as_ref().is_some_and(|c| now() < c.deadline) {
             "States.HeartbeatTimeout"
@@ -231,6 +246,7 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
         "Task" => {
             let resource = asl::string(s, "Resource")?;
             let callback = resource == asl::SQS_CALLBACK;
+            let activity = crate::activity::resource(resource);
             let timeout = evaluate!(task_millis(
                 s,
                 &input,
@@ -244,7 +260,7 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
                 "HeartbeatSecondsPath"
             ));
             if heartbeat.is_some()
-                && (!callback || heartbeat >= Some(timeout.unwrap_or(31_536_000_000)))
+                && (!(callback || activity) || heartbeat >= Some(timeout.unwrap_or(31_536_000_000)))
             {
                 return expression_error(db, r, s, anyhow::anyhow!("invalid heartbeat deadline"))
                     .map(|_| None);
@@ -256,6 +272,14 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
             }
             let p = evaluate!(asl::parameters(s, &input, &ctx, "Parameters"));
             let encoded = evaluate!(asl::encoded(&p));
+            if activity {
+                if crate::activity::exists(db, resource)? {
+                    crate::activity::schedule(db, r, resource, encoded, timeout, heartbeat)?;
+                } else {
+                    fail(db, r, "States.Runtime", "activity does not exist")?;
+                }
+                return Ok(None);
+            }
             let (rt, op) = resource_names(s);
             r.event(
                 db,
@@ -295,8 +319,13 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
             if r.phase == "join" {
                 fanout::join(db, r, s)?;
             } else {
+                let settings = if crate::map_run::distributed(s) {
+                    Some(evaluate!(crate::map_run::settings(s, &input)))
+                } else {
+                    None
+                };
                 let inputs = evaluate!(fanout::inputs(r, s, input));
-                fanout::start(db, r, s, inputs)?;
+                fanout::start(db, r, s, inputs, settings)?;
             }
             return Ok(None);
         }
@@ -354,7 +383,7 @@ fn advance(db: &Connection, arn: &str, region: &str) -> Result<Option<Call>> {
     };
     if !matches!(
         r.phase.as_str(),
-        "ready" | "waiting" | "retry" | "uncertain" | "callback" | "join" | "blocked"
+        "ready" | "waiting" | "retry" | "uncertain" | "callback" | "join" | "blocked" | "activity"
     ) {
         return Ok(None);
     }
@@ -416,8 +445,8 @@ pub fn finish_task(db: &Connection, r: &mut Run, outcome: Outcome) -> Result<()>
     }
 }
 
-fn fail_history(db: &Connection, run: &mut Run, message: &str) -> Result<()> {
-    if run.branch.is_some() {
+pub(crate) fn fail_history(db: &Connection, run: &mut Run, message: &str) -> Result<()> {
+    if run.branch.is_some() && run.map_run.is_none() {
         let mut root = Run::load(db, run.execution_id())?.unwrap();
         fanout::cancel(db, &root.arn)?;
         fail(db, &mut root, "States.HistoryLimitExceeded", message)?;
@@ -445,7 +474,7 @@ fn task_millis(s: &Value, input: &Value, fixed: &str, path: &str) -> Result<Opti
 }
 
 const RUNNABLE: &str =
-    "phase IN ('ready','waiting','retry','uncertain','callback','join','blocked')";
+    "phase IN ('ready','waiting','retry','uncertain','callback','join','blocked','activity')";
 
 pub fn has_due(db: &Connection) -> Result<bool> {
     Ok(db
@@ -497,7 +526,19 @@ fn apply_outcome(db: &Connection, r: &mut Run, outcome: Outcome) -> Result<()> {
             let mut detail = io("output", &v.to_string());
             detail["resourceType"] = json!(rt);
             detail["resource"] = json!(op);
-            r.event(db, "TaskSucceeded", "taskSucceededEventDetails", detail)?;
+            if s["Resource"]
+                .as_str()
+                .is_some_and(crate::activity::resource)
+            {
+                r.event(
+                    db,
+                    "ActivitySucceeded",
+                    "activitySucceededEventDetails",
+                    io("output", &v.to_string()),
+                )?;
+            } else {
+                r.event(db, "TaskSucceeded", "taskSucceededEventDetails", detail)?;
+            }
             let data = asl::parameters(s, &v, &context(r), "ResultSelector")
                 .and_then(|v| asl::merge(serde_json::from_str(&r.data)?, v, s.get("ResultPath")))
                 .and_then(|v| asl::select(&v, s.get("OutputPath")));

@@ -58,6 +58,13 @@ pub fn init(db: &Connection) -> Result<()> {
       CREATE TABLE IF NOT EXISTS machine_aliases(arn TEXT PRIMARY KEY, machine TEXT NOT NULL, routes TEXT NOT NULL, description TEXT, created INTEGER NOT NULL, updated INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS runs_by_machine ON runs(json_extract(snapshot,'$.machine'));
       CREATE INDEX IF NOT EXISTS closed_runs ON runs(json_extract(snapshot,'$.stop')) WHERE phase='closed';
+      CREATE TABLE IF NOT EXISTS express_machines(machine TEXT PRIMARY KEY REFERENCES machines ON DELETE CASCADE);
+      CREATE TABLE IF NOT EXISTS map_runs(arn TEXT PRIMARY KEY,parent TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,frame TEXT NOT NULL,status TEXT NOT NULL,start INTEGER NOT NULL,stop INTEGER,settings TEXT NOT NULL,redrive_count INTEGER NOT NULL,redrive_date INTEGER);
+      CREATE INDEX IF NOT EXISTS map_parent ON map_runs(parent,start);
+      CREATE INDEX IF NOT EXISTS map_executions ON runs(json_extract(snapshot,'$.map_run'));
+      CREATE TABLE IF NOT EXISTS activities(arn TEXT PRIMARY KEY,name TEXT NOT NULL,created INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS activity_tasks(execution TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,activity TEXT NOT NULL,input TEXT NOT NULL,timeout INTEGER,heartbeat INTEGER,queued INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS pending_activities ON activity_tasks(activity,queued,execution);
       CREATE TABLE IF NOT EXISTS task_tokens(token TEXT PRIMARY KEY, execution TEXT NOT NULL UNIQUE REFERENCES runs ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS branches(child TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE, parent TEXT NOT NULL REFERENCES runs ON DELETE CASCADE, idx INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS branch_parent ON branches(parent,idx);
@@ -100,6 +107,12 @@ pub struct Run {
     pub branch: Option<Branch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fanout: Option<Fanout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ephemeral: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Scope {
@@ -115,12 +128,18 @@ pub struct Branch {
     pub index: usize,
     pub label: String,
     pub map: bool,
+    #[serde(default)]
+    pub generation: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Fanout {
     pub concurrency: usize,
     pub map: bool,
+    #[serde(default)]
+    pub generation: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_run: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -136,6 +155,10 @@ impl Callback {
             .unwrap_or(self.deadline)
             .min(self.deadline)
     }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -154,6 +177,7 @@ impl Run {
     pub fn execution_id(&self) -> &str {
         self.branch
             .as_ref()
+            .filter(|_| self.map_run.is_none())
             .map_or(&self.arn, |branch| &branch.root)
     }
     pub fn definition(&self, db: &Connection) -> Result<String> {
@@ -172,7 +196,8 @@ impl Run {
         }
     }
     pub fn deadline(&self) -> i64 {
-        self.start.saturating_add(365 * 86_400_000i64)
+        self.deadline_ms
+            .unwrap_or_else(|| self.start.saturating_add(365 * 86_400_000i64))
     }
     pub fn expired(&mut self, db: &Connection) -> Result<bool> {
         if now() < self.deadline() {
@@ -182,7 +207,16 @@ impl Run {
             db,
             "TIMED_OUT",
             Some("States.Timeout".into()),
-            Some("Standard execution reached one year".into()),
+            Some(
+                if self.ephemeral {
+                    "Express execution exceeded its time limit"
+                } else if self.deadline_ms.is_some() {
+                    "Execution exceeded its configured time limit"
+                } else {
+                    "Standard execution reached one year"
+                }
+                .into(),
+            ),
         )?;
         Ok(true)
     }
@@ -204,6 +238,9 @@ impl Run {
         Ok(raw.map(|v| serde_json::from_str(&v)).transpose()?)
     }
     pub fn clear_task(&mut self, db: &Connection) -> Result<()> {
+        if matches!(self.phase.as_str(), "activity" | "callback") {
+            db.execute("DELETE FROM activity_tasks WHERE execution=?", [&self.arn])?;
+        }
         if self.callback.take().is_some() {
             db.execute("DELETE FROM task_tokens WHERE execution=?", [&self.arn])?;
         }
@@ -211,6 +248,10 @@ impl Run {
         Ok(())
     }
     pub fn event(&mut self, db: &Connection, kind: &str, detail: &str, body: Value) -> Result<()> {
+        if self.ephemeral {
+            self.last += 1;
+            return Ok(());
+        }
         let tail = db
             .query_row(
                 "SELECT coalesce(max(id),0) FROM history WHERE arn=?",
@@ -249,6 +290,15 @@ impl Run {
         cause: Option<String>,
     ) -> Result<()> {
         self.clear_task(db)?;
+        crate::map_run::finish(
+            db,
+            self,
+            if status == "ABORTED" {
+                "ABORTED"
+            } else {
+                "FAILED"
+            },
+        )?;
         self.status = status.into();
         self.phase = "closed".into();
         self.stop = Some(now());
@@ -261,7 +311,9 @@ impl Run {
         if let Some(c) = &self.cause {
             detail["cause"] = json!(c);
         }
-        if let Some(branch) = &self.branch {
+        if let Some(branch) = &self.branch
+            && self.map_run.is_none()
+        {
             if branch.map {
                 detail["index"] = json!(branch.index);
                 detail["name"] = json!(branch.label);

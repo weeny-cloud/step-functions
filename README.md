@@ -72,14 +72,14 @@ For standalone mode, run one process per directory. While suspended it cannot di
 
 | Area | Implemented slice |
 | --- | --- |
-| API | 24 Standard CLI operations covering machine and execution lifecycle, versions, aliases, redrive and callbacks. SigV4, JSON 1.0, one region, account, principal and bound role. Executions use the immutable definition revision selected at start. |
+| API | 34 CLI operations covering Standard workflow lifecycle, Activities, single-state testing, Distributed Map, and Synchronous Express. SigV4, JSON 1.0, one region, account, principal and bound role. Executions use the immutable definition revision selected at start. |
 | JSONPath | Root, simple dot members, quoted bracket members and nonnegative array indexes. InputPath, Parameters, ResultSelector, ResultPath and OutputPath on applicable states. Null path behavior, nested templates and context paths for execution, machine, state, retry count, Map item and callback token. |
 | Choice and Wait | StringEquals, BooleanEquals, NumericEquals, NumericLessThan, NumericGreaterThan, IsPresent, IsNull, And, Or, Not and Default. Seconds, SecondsPath, Timestamp and TimestampPath. |
 | Tasks | Optimized SQS SendMessage, SQS SendMessage with a task token, and EventBridge PutEvents. Exact configured destinations, signed requests, JSON message/detail encoding and execution/machine ARNs on outgoing events. Entries in one batch must share endpoint and credentials. |
 | Failure handling | Ordered Retry and Catch, ErrorEquals, IntervalSeconds, BackoffRate, MaxAttempts, MaxDelaySeconds, JitterStrategy and Catch ResultPath. Retry budgets reset on each state visit. States.Runtime bypasses handlers. States.DataLimitExceeded can be named explicitly. |
 | Limits | 256 KiB state data, 1 MiB definition, 25,000 history events, one-year execution deadline, JSON decoder nesting limit and up to 120 reference-path segments. History supports both orders, optional payloads and 24-hour signed pagination tokens. Pages may end early at roughly 1 MiB. |
 
-Definitions support Parallel, inline Map and SQS task-token callbacks. The CLI lifecycle includes list, update, delete, validation, redrive, versions and aliases. The service expires closed execution history after 90 days. [Operation-by-operation coverage](docs/standard-release.md) · [Verification results and differences](docs/verification.md)
+Definitions support Parallel, inline and Distributed Map, Activity workers and SQS task-token callbacks. Synchronous Express and single-state testing are also available. [Workers, Map Runs and Express](docs/workers-map-express.md) The CLI lifecycle includes list, update, delete, validation, redrive, versions and aliases. The service expires closed execution history after 90 days. [Operation-by-operation coverage](docs/standard-release.md) · [Verification results and differences](docs/verification.md)
 
 ## Verification
 

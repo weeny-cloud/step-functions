@@ -335,7 +335,7 @@ fn validate_handlers(s: &Value, k: &str, states: &serde_json::Map<String, Value>
     }
     Ok(())
 }
-fn validate_path(s: &Value, k: &str) -> Result<()> {
+pub(crate) fn validate_path(s: &Value, k: &str) -> Result<()> {
     if let Some(v) = s.get(k).filter(|v| !v.is_null()) {
         parts(v.as_str().ok_or_else(|| anyhow!("invalid {k}"))?)?;
     }
@@ -344,13 +344,28 @@ fn validate_path(s: &Value, k: &str) -> Result<()> {
 pub fn validate(d: &Value) -> Result<()> {
     fields(
         d,
-        &["Comment", "Version", "QueryLanguage", "StartAt", "States"],
+        &[
+            "Comment",
+            "Version",
+            "QueryLanguage",
+            "StartAt",
+            "States",
+            "TimeoutSeconds",
+        ],
     )?;
     ensure!(
         d.get("QueryLanguage").is_none_or(|v| v == "JSONPath")
             && d.get("Version").is_none_or(|v| v == "1.0"),
         "requires ASL 1.0 JSONPath"
     );
+    if let Some(timeout) = d.get("TimeoutSeconds") {
+        ensure!(
+            timeout
+                .as_u64()
+                .is_some_and(|value| (1..=31_536_000).contains(&value)),
+            "invalid workflow TimeoutSeconds"
+        );
+    }
     let states = d["States"]
         .as_object()
         .ok_or_else(|| anyhow!("expected States"))?;
@@ -399,7 +414,8 @@ pub fn validate(d: &Value) -> Result<()> {
                     "HeartbeatSecondsPath",
                 ]);
                 ensure!(
-                    matches!(string(s, "Resource")?, SQS | SQS_CALLBACK | EVENTS),
+                    matches!(string(s, "Resource")?, SQS | SQS_CALLBACK | EVENTS)
+                        || crate::activity::resource(string(s, "Resource")?),
                     "unsupported Task resource"
                 );
                 for (fixed, path) in [
@@ -422,7 +438,8 @@ pub fn validate(d: &Value) -> Result<()> {
                 }
                 if s.get("HeartbeatSeconds").is_some() || s.get("HeartbeatSecondsPath").is_some() {
                     ensure!(
-                        s["Resource"] == SQS_CALLBACK,
+                        s["Resource"] == SQS_CALLBACK
+                            || crate::activity::resource(string(s, "Resource")?),
                         "heartbeats require a callback task"
                     );
                 }
@@ -473,15 +490,35 @@ pub fn validate(d: &Value) -> Result<()> {
                     let object = processor
                         .as_object_mut()
                         .ok_or_else(|| anyhow!("invalid Map processor"))?;
+                    let distributed = crate::map_run::distributed(s);
                     if let Some(config) = object.remove("ProcessorConfig") {
-                        fields(&config, &["Mode"])?;
-                        ensure!(config["Mode"] == "INLINE", "requires inline Map");
+                        if distributed {
+                            fields(&config, &["Mode", "ExecutionType"])?;
+                            ensure!(
+                                config["ExecutionType"] == "STANDARD",
+                                "requires Standard Map children"
+                            );
+                        } else {
+                            fields(&config, &["Mode"])?;
+                            ensure!(config["Mode"] == "INLINE", "invalid Map mode");
+                        }
+                    }
+                    if distributed {
+                        keys.extend([
+                            "Label",
+                            "MaxConcurrencyPath",
+                            "ToleratedFailureCount",
+                            "ToleratedFailureCountPath",
+                            "ToleratedFailurePercentage",
+                            "ToleratedFailurePercentagePath",
+                        ]);
+                        crate::map_run::validate(s)?;
                     }
                     validate(&processor)?;
                     if s.get("ItemsPath").is_some() {
                         parts(string(s, "ItemsPath")?)?;
                     }
-                    if let Some(v) = s.get("MaxConcurrency") {
+                    if !distributed && let Some(v) = s.get("MaxConcurrency") {
                         ensure!(
                             v.as_u64().is_some_and(|n| n <= 40),
                             "MaxConcurrency must be between 0 and 40"

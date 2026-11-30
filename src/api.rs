@@ -50,7 +50,15 @@ pub(crate) fn arn<'a>(cfg: &Config, p: &'a Value, k: &str, kind: &str) -> Result
     let prefix = format!("arn:aws:states:{}:{}:{kind}:", cfg.region, cfg.account_id);
     let pieces: Vec<_> = a.strip_prefix(&prefix).unwrap_or("").split(':').collect();
     if pieces.len() != if kind == "execution" { 2 } else { 1 }
-        || pieces.iter().any(|s| name(s).is_err())
+        || pieces.iter().enumerate().any(|(i, s)| {
+            if kind == "execution"
+                && i == 0
+                && let Some((machine, label)) = s.split_once('/')
+            {
+                return name(machine).is_err() || name(label).is_err();
+            }
+            name(s).is_err()
+        })
     {
         bail!(err("InvalidArn", format!("Invalid Arn: '{a}'")))
     }
@@ -192,6 +200,17 @@ fn history(cfg: &Config, db: &Connection, r: &Run, p: &Value) -> Result<Value> {
     response["events"] = Value::Array(events);
     Ok(response)
 }
+pub(crate) fn execution_input(p: &Value) -> Result<&str> {
+    let input = if p.get("input").is_some() {
+        string(p, "input")?
+    } else {
+        "{}"
+    };
+    if input.len() > 262144 || serde_json::from_str::<Value>(input).is_err() {
+        bail!(err("InvalidExecutionInput", "expected JSON up to 256 KiB"));
+    }
+    Ok(input)
+}
 pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Result<Value> {
     let result = match op {
         "CreateStateMachine" => {
@@ -208,23 +227,39 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
             )?;
             let n = string(p, "name")?;
             name(n)?;
-            if p.get("type").is_some_and(|v| v != "STANDARD") {
-                bail!(err(
-                    "StateMachineTypeNotSupported",
-                    "only STANDARD is supported"
-                ))
+            let kind = p
+                .get("type")
+                .map(|_| string(p, "type"))
+                .transpose()?
+                .unwrap_or("STANDARD");
+            if !matches!(kind, "STANDARD" | "EXPRESS") {
+                bail!(invalid("invalid state machine type"));
             }
             let role = string(p, "roleArn")?;
             if role != cfg.role_arn {
                 bail!(err("AccessDeniedException", "role is not bound"))
             }
             let raw = string(p, "definition")?;
-            catalog::definition(raw)?;
+            catalog::definition_for(raw, kind)?;
             let a = format!(
                 "arn:aws:states:{}:{}:stateMachine:{n}",
                 cfg.region, cfg.account_id
             );
+            if machine(tx, &a).is_ok() && crate::express::machine_type(tx, &a)? != kind {
+                bail!(err(
+                    "StateMachineAlreadyExists",
+                    "state machine already exists with different type"
+                ));
+            }
             let date = catalog::create(cfg, tx, &a, raw)?;
+            if kind == "EXPRESS" {
+                tx.execute(
+                    "INSERT INTO express_machines VALUES(?) ON CONFLICT DO NOTHING",
+                    [&a],
+                )?;
+            } else {
+                tx.execute("DELETE FROM express_machines WHERE machine=?", [&a])?;
+            }
             let mut result = json!({"stateMachineArn":a,"creationDate":seconds(date)});
             if let Some(version) = catalog::publish_created(tx, &a, raw, p)? {
                 result["stateMachineVersionArn"] = json!(version);
@@ -237,7 +272,7 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
             let target = catalog::resolve(cfg, tx, requested, false)?;
             let a = &target.machine;
             let (raw, date) = (&target.definition, target.created);
-            let mut response = json!({"stateMachineArn":requested,"name":a.rsplit(':').next(),"definition":raw,"roleArn":cfg.role_arn,"type":"STANDARD","status":"ACTIVE","creationDate":seconds(date),"loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
+            let mut response = json!({"stateMachineArn":requested,"name":a.rsplit(':').next(),"definition":raw,"roleArn":cfg.role_arn,"type":crate::express::machine_type(tx,a)?,"status":"ACTIVE","creationDate":seconds(date),"loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
             if let Some(revision) = target.revision {
                 response["revisionId"] = json!(revision);
             }
@@ -255,18 +290,18 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
             let target = catalog::resolve(cfg, tx, string(p, "stateMachineArn")?, true)?;
             let a = target.machine.as_str();
             let raw = &target.definition;
+            if crate::express::machine_type(tx, a)? == "EXPRESS" {
+                bail!(err(
+                    "StateMachineTypeNotSupported",
+                    "Express workflows require StartSyncExecution on this endpoint"
+                ));
+            }
             let n = match p.get("name") {
                 None => new_id().to_string(),
                 Some(_) => string(p, "name")?.into(),
             };
             name(&n)?;
-            let input = match p.get("input") {
-                None => "{}",
-                Some(_) => string(p, "input")?,
-            };
-            if input.len() > 262144 || serde_json::from_str::<Value>(input).is_err() {
-                bail!(err("InvalidExecutionInput", "expected JSON up to 256 KiB"))
-            }
+            let input = execution_input(p)?;
             let execution = format!("{}:{n}", a.replacen(":stateMachine:", ":execution:", 1));
             let mut date = now();
             let old = Run::load(tx, &execution)?;
@@ -307,6 +342,11 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                     task_deadline: None,
                     branch: None,
                     fanout: None,
+                    map_run: None,
+                    deadline_ms: def["TimeoutSeconds"]
+                        .as_i64()
+                        .map(|seconds| date + seconds * 1000),
+                    ephemeral: false,
                 };
                 r.save(tx)?;
                 let mut body = io("input", input);
@@ -348,6 +388,9 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                 _ => {
                     fields(p, &["executionArn"])?;
                     let mut v = json!({"executionArn":a,"stateMachineArn":r.machine,"name":r.name,"status":r.status,"startDate":seconds(r.start),"input":r.input,"inputDetails":{"included":true},"redriveCount":r.redrive_count});
+                    if let Some(map) = &r.map_run {
+                        v["mapRunArn"] = json!(map);
+                    }
                     if let Some(a) = &r.version {
                         v["stateMachineVersionArn"] = json!(a);
                     }
@@ -386,6 +429,9 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
         "SendTaskSuccess" | "SendTaskFailure" | "SendTaskHeartbeat" => {
             crate::lifecycle::callback(tx, op, p)?
         }
+        "CreateActivity" | "DeleteActivity" | "DescribeActivity" | "ListActivities"
+        | "GetActivityTask" => crate::activity::apply(cfg, tx, op, p)?,
+        "DescribeMapRun" | "ListMapRuns" | "UpdateMapRun" => crate::map_run::apply(cfg, tx, op, p)?,
         _ => catalog::apply(cfg, tx, op, p)?,
     };
     Ok(result)
@@ -407,16 +453,28 @@ fn writes(op: &str) -> bool {
             | "SendTaskSuccess"
             | "SendTaskFailure"
             | "SendTaskHeartbeat"
+            | "UpdateMapRun"
+            | "CreateActivity"
+            | "DeleteActivity"
+            | "GetActivityTask"
     )
 }
 
+pub(crate) fn unavailable() -> anyhow::Error {
+    err(
+        "ServiceUnavailable",
+        "workflow leader with quorum is unavailable",
+    )
+}
 async fn dispatch(app: &App, op: &str, p: Value) -> Result<Value> {
-    let unavailable = || {
-        err(
-            "ServiceUnavailable",
-            "workflow leader with quorum is unavailable",
-        )
-    };
+    match op {
+        "GetActivityTask" => crate::activity::poll(app, p).await,
+        "TestState" => crate::state_test::test(app, p).await,
+        "StartSyncExecution" => crate::express::start(app, p).await,
+        _ => dispatch_one(app, op, p).await,
+    }
+}
+pub(crate) async fn dispatch_one(app: &App, op: &str, p: Value) -> Result<Value> {
     let mutating = writes(op);
     let result = if let Some(cluster) = &app.cluster {
         if cluster.term().is_none() {

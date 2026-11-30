@@ -190,6 +190,25 @@ class Cluster(unittest.TestCase):
             eventually(
                 lambda: any(x["type"] == "WaitStateEntered" for x in initial.history(w))
             )
+            activity = initial.client.create_activity(name="failover-worker")[
+                "activityArn"
+            ]
+            local = initial.create(
+                {
+                    "work": {
+                        "Type": "Task",
+                        "Resource": activity,
+                        "TimeoutSeconds": 15,
+                        "End": True,
+                    }
+                },
+                "activity",
+            )
+            claimed = initial.run(local, "claimed-before-failover", data='{"job":7}')
+            task = initial.client.get_activity_task(
+                activityArn=activity, workerName="first-leader"
+            )
+            assert json.loads(task["input"]) == {"job": 7}
             external = initial.create(
                 {
                     "send": {
@@ -207,6 +226,11 @@ class Cluster(unittest.TestCase):
             live.remove(initial)
             elected = eventually(leader, timeout=15)
             self.assertNotEqual(elected.voter, initial.voter)
+            elected.client.send_task_heartbeat(taskToken=task["taskToken"])
+            elected.client.send_task_success(
+                taskToken=task["taskToken"], output='{"done":7}'
+            )
+            assert json.loads(elected.finished(claimed)["output"]) == {"done": 7}
             release.set()
             self.assertEqual(elected.finished(w)["status"], "SUCCEEDED")
             failure = elected.finished(e)
@@ -217,6 +241,30 @@ class Cluster(unittest.TestCase):
             self.assertEqual(
                 sum(h["type"] == "WaitStateEntered" for h in elected.history(w)), 1
             )
+
+            mapped = elected.create(
+                {
+                    "map": {
+                        "Type": "Map",
+                        "Label": "replicated",
+                        "End": True,
+                        "ItemProcessor": {
+                            "ProcessorConfig": {
+                                "Mode": "DISTRIBUTED",
+                                "ExecutionType": "STANDARD",
+                            },
+                            "StartAt": "done",
+                            "States": {"done": {"Type": "Pass", "End": True}},
+                        },
+                    }
+                },
+                "map",
+            )
+            parent = elected.run(mapped, "archived-map", data="[1,2]")
+            assert json.loads(elected.finished(parent)["output"]) == [1, 2]
+            map_id = elected.client.list_map_runs(executionArn=parent)["mapRuns"][0][
+                "mapRunArn"
+            ]
 
             done = elected.create({"done": {"Type": "Succeed"}}, "post-failover")
             for i in range(12):
@@ -243,6 +291,16 @@ class Cluster(unittest.TestCase):
             self.assertEqual(
                 len(current.client.list_executions(stateMachineArn=done)["executions"]),
                 12,
+            )
+
+            assert (
+                current.client.describe_map_run(mapRunArn=map_id)["executionCounts"][
+                    "succeeded"
+                ]
+                == 2
+            )
+            assert (
+                len(current.client.list_executions(mapRunArn=map_id)["executions"]) == 2
             )
 
             minority = next(n for n in followers if n != current)

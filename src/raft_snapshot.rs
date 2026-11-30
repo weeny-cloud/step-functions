@@ -83,7 +83,15 @@ impl<'de> Visitor<'de> for Tables<'_> {
         }
         for ((table, _), present) in SNAPSHOT_TABLES.iter().zip(seen) {
             if !present {
-                return Err(de::Error::missing_field(table));
+                if !matches!(
+                    *table,
+                    "activities" | "activity_tasks" | "map_runs" | "express_machines"
+                ) {
+                    return Err(de::Error::missing_field(table));
+                }
+                self.0
+                    .execute(&format!("DELETE FROM {table}"), [])
+                    .map_err(de::Error::custom)?;
             }
         }
         Ok(())

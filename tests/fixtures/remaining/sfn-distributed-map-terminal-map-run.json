@@ -1,0 +1,536 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "sfn-distributed-map-terminal-map-run",
+  "scenario": "distributed-map-terminal-map-run",
+  "task": "Run a STANDARD state machine whose Distributed Map fans out over exactly two inline items to completion, then read the terminal map run: DescribeExecution SUCCEEDED with both items echoed, ListMapRuns names exactly one run under the map's label, and DescribeMapRun reports SUCCEEDED with exact itemCounts and executionCounts for two items.",
+  "metadata": {
+    "source": "recorded",
+    "service": "sfn",
+    "capture_region": "us-west-2",
+    "smithy_model": "present",
+    "smithy_namespace": "com.amazonaws.sfn"
+  },
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    },
+    {
+      "name": "role_name",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.RoleName"
+      }
+    },
+    {
+      "name": "role_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.Arn"
+      }
+    },
+    {
+      "name": "sm_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 3,
+        "path": "$.stateMachineArn"
+      }
+    },
+    {
+      "name": "exec_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 4,
+        "path": "$.executionArn"
+      }
+    },
+    {
+      "name": "map_run_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "task",
+        "step": 6,
+        "path": "$.mapRuns[0].mapRunArn"
+      }
+    }
+  ],
+  "phases": [
+    {
+      "name": "setup",
+      "kind": "script"
+    },
+    {
+      "name": "task",
+      "kind": "script"
+    },
+    {
+      "name": "teardown",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "setup",
+      "service": "iam",
+      "operation": "CreateRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "CreateRole",
+          "Version": "2010-05-08",
+          "RoleName": "sim2real-probe-sfn-dmap-{{$generated_uuid}}",
+          "AssumeRolePolicyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"Service\": \"states.amazonaws.com\"}, \"Action\": \"sts:AssumeRole\"}]}",
+          "Description": "sim2real-probe sfn distributed map wire fixture"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    },
+    {
+      "index": 2,
+      "phase": "setup",
+      "service": "iam",
+      "operation": "PutRolePolicy",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "PutRolePolicy",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}",
+          "PolicyName": "sim2real-probe-sfn-dmap-child-start",
+          "PolicyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Action\": [\"states:StartExecution\"], \"Resource\": [\"arn:aws:states:{{region}}:{{account}}:stateMachine:sim2real-probe-sfn-dmap-*\"]}, {\"Effect\": \"Allow\", \"Action\": [\"states:DescribeExecution\", \"states:StopExecution\"], \"Resource\": [\"arn:aws:states:{{region}}:{{account}}:execution:sim2real-probe-sfn-dmap-*\"]}]}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    },
+    {
+      "index": 3,
+      "phase": "setup",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "sim2real-probe-sfn-dmap-{{$generated_uuid}}",
+          "definition": "{\"Comment\": \"sim2real probe: distributed map over two inline items\", \"StartAt\": \"Fanout\", \"States\": {\"Fanout\": {\"Type\": \"Map\", \"ItemsPath\": \"$.items\", \"ItemProcessor\": {\"ProcessorConfig\": {\"Mode\": \"DISTRIBUTED\", \"ExecutionType\": \"STANDARD\"}, \"StartAt\": \"Echo\", \"States\": {\"Echo\": {\"Type\": \"Pass\", \"End\": true}}}, \"Label\": \"fanout\", \"End\": true}}}",
+          "roleArn": "{{role_arn}}",
+          "type": "STANDARD"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      },
+      "retry_on_status": [
+        400
+      ],
+      "retry_max": 12,
+      "retry_delay": 5.0
+    },
+    {
+      "index": 4,
+      "phase": "setup",
+      "service": "states",
+      "operation": "StartExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}",
+          "input": "{\"items\": [{\"id\": \"a\"}, {\"id\": \"b\"}]}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      },
+      "delay_before": 15.0
+    },
+    {
+      "index": 5,
+      "phase": "task",
+      "service": "states",
+      "operation": "DescribeExecution",
+      "region": "us-west-2",
+      "poll": {
+        "path": "$.status",
+        "until": [
+          "SUCCEEDED"
+        ],
+        "fail_on": [
+          "FAILED",
+          "TIMED_OUT",
+          "ABORTED"
+        ],
+        "max_attempts": 60,
+        "delay": 2
+      },
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "executionArn": "{{exec_arn}}",
+          "input": "{\"items\": [{\"id\": \"a\"}, {\"id\": \"b\"}]}",
+          "inputDetails": {
+            "__type": "com.amazonaws.swf.base.model#CloudWatchEventsExecutionDataDetails",
+            "included": true
+          },
+          "name": "<shaped-not-asserted>",
+          "output": "[{\"id\":\"a\"},{\"id\":\"b\"}]",
+          "outputDetails": {
+            "__type": "com.amazonaws.swf.base.model#CloudWatchEventsExecutionDataDetails",
+            "included": true
+          },
+          "redriveCount": 0,
+          "redriveStatus": "NOT_REDRIVABLE",
+          "redriveStatusReason": "Execution is SUCCEEDED and cannot be redriven",
+          "startDate": "<shaped-not-asserted>",
+          "stateMachineArn": "{{sm_arn}}",
+          "status": "SUCCEEDED",
+          "stopDate": "<shaped-not-asserted>"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$.name",
+            "policy": "shape:uuid"
+          },
+          {
+            "path": "$.startDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$.stopDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 6,
+      "phase": "task",
+      "service": "states",
+      "operation": "ListMapRuns",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.ListMapRuns",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "mapRuns": [
+            {
+              "executionArn": "{{exec_arn}}",
+              "mapRunArn": "<shaped-not-asserted>",
+              "startDate": "<shaped-not-asserted>",
+              "stateMachineArn": "{{sm_arn}}/fanout",
+              "stopDate": "<shaped-not-asserted>"
+            }
+          ]
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$.mapRuns[0].mapRunArn",
+            "policy": "shape:regex:^arn:aws:states:[a-z]{2}(-[a-z]+)+-[0-9]:[0-9]{12}:mapRun:sim2real-probe-sfn-dmap-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/fanout:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          {
+            "path": "$.mapRuns[0].startDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$.mapRuns[0].stopDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 7,
+      "phase": "task",
+      "service": "states",
+      "operation": "DescribeMapRun",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeMapRun",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "mapRunArn": "{{map_run_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "executionArn": "{{exec_arn}}",
+          "executionCounts": {
+            "aborted": 0,
+            "failed": 0,
+            "failuresNotRedrivable": 0,
+            "pending": 0,
+            "pendingRedrive": 0,
+            "resultsWritten": 2,
+            "running": 0,
+            "succeeded": 2,
+            "timedOut": 0,
+            "total": 2
+          },
+          "itemCounts": {
+            "aborted": 0,
+            "failed": 0,
+            "failuresNotRedrivable": 0,
+            "pending": 0,
+            "pendingRedrive": 0,
+            "resultsWritten": 2,
+            "running": 0,
+            "succeeded": 2,
+            "timedOut": 0,
+            "total": 2
+          },
+          "mapRunArn": "{{map_run_arn}}",
+          "maxConcurrency": 2147483647,
+          "redriveCount": 0,
+          "startDate": "<shaped-not-asserted>",
+          "status": "SUCCEEDED",
+          "stopDate": "<shaped-not-asserted>",
+          "toleratedFailureCount": 0,
+          "toleratedFailurePercentage": 0.0
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$.startDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$.stopDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 8,
+      "phase": "teardown",
+      "service": "states",
+      "operation": "DeleteStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DeleteStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    },
+    {
+      "index": 9,
+      "phase": "teardown",
+      "service": "iam",
+      "operation": "DeleteRolePolicy",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "DeleteRolePolicy",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}",
+          "PolicyName": "sim2real-probe-sfn-dmap-child-start"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    },
+    {
+      "index": 10,
+      "phase": "teardown",
+      "service": "iam",
+      "operation": "DeleteRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "DeleteRole",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    }
+  ],
+  "tags": [
+    "axis:happy-path",
+    "cap:c3",
+    "dp:api",
+    "plane:control",
+    "plane:data"
+  ]
+}
