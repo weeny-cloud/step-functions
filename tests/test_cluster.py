@@ -267,6 +267,7 @@ class Cluster(unittest.TestCase):
             ]
 
             done = elected.create({"done": {"Type": "Succeed"}}, "post-failover")
+            elected.client.tag_resource(resourceArn=done, tags=[{"key": "replicated", "value": "yes"}])
             for i in range(12):
                 self.assertEqual(
                     elected.finished(elected.run(done, f"snapshot-{i}"))["status"],
@@ -288,6 +289,10 @@ class Cluster(unittest.TestCase):
             live.remove(elected)
             current = eventually(leader, timeout=15)
             self.assertEqual(current.describe(w)["status"], "SUCCEEDED")
+            self.assertEqual(
+                current.client.list_tags_for_resource(resourceArn=done)["tags"],
+                [{"key": "replicated", "value": "yes"}],
+            )
             self.assertEqual(
                 len(current.client.list_executions(stateMachineArn=done)["executions"]),
                 12,

@@ -1,6 +1,6 @@
 [package]
 name = "weeny-step-functions"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -8,11 +8,13 @@ publish = false
 [dependencies]
 anyhow = "1"
 axum = "0.8"
+base64 = "0.22.1"
 chrono = "0.4"
 fs2 = "0.4"
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
+md-5 = "0.10.6"
 openraft = { version = "0.9.26", features = ["serde", "storage-v2"] }
 subtle = "2"
 percent-encoding = "2"
@@ -24,3 +26,6 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["full"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+jlens-core = "=0.37.0"
+sha1 = "=0.10.6"
+serde_json_path = { version = "=0.7.2", default-features = false }

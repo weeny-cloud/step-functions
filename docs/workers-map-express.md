@@ -1,16 +1,16 @@
 # Activities, state testing, Distributed Map, and Express
 
-The service exposes 34 of the 37 Step Functions CLI commands. The remaining commands are resource tagging. The supported options are listed below and in the [Standard compatibility notes](standard-release.md).
+The service exposes all 37 Step Functions CLI operation names. TagResource, UntagResource and ListTagsForResource manage local State Machine and Activity metadata. The supported execution options are listed below and in the [Standard compatibility notes](standard-release.md).
 
 ## Activity workers
 
 Create an Activity with `aws stepfunctions create-activity --name receipts`, then set the `Resource` of a Task to the returned Activity ARN. A worker calls `get-activity-task --activity-arn "$ACTIVITY_ARN" --worker-name receipts-1`. Set its SDK read timeout to at least 65 seconds. A poll with no work expires after 60 seconds. With work it returns the JSON input and token.
 
-The claim is committed before the worker receives a token. The worker sends task success, failure, or heartbeat through the existing signed API. Timeout and heartbeat clocks start at claim. An abandoned claim remains assigned until its deadline. Configure ASL retries to schedule a new attempt with a new token. Deleting an Activity stops new claims and invalidates outstanding tokens. Use a stable business ID when retrying work with an uncertain external result.
+The claim is committed before the worker receives a token. The worker sends task success, failure, or heartbeat through the existing signed API. Timeout and heartbeat clocks start at claim. An abandoned claim remains assigned until its deadline. Configure ASL retries to schedule a new attempt with a new token. Deleting an Activity stops new claims and invalidates outstanding tokens. A consumed, aborted or expired token returns TaskTimedOut while its execution is retained. A live claim revoked by Activity deletion returns TaskDoesNotExist. An Activity heartbeat lapse reports States.Timeout to Retry and Catch. Use a stable business ID when retrying work with an uncertain external result.
 
 ## Test a state
 
-The supported JSONPath states can be tested without creating an execution. Use `stateName` to select one state from a full definition. DEBUG or TRACE includes the input and result transformations that were applicable. Live Task tests require the configured role and can call the operator-bound SQS or EventBridge destination. Use a mock for an isolated test with a synthetic Task response. Callback Tasks, Activities, Parallel and Map require a mock. Variables, JSONata and AWS service-model validation for arbitrary mocked integrations are outside this subset.
+Supported JSONPath and JSONata states can be tested without creating an execution. Use `stateName` to select one state from a full definition. DEBUG or TRACE includes the input and result transformations that were applicable. Live Task tests require the configured role and can call the operator-bound SQS or EventBridge destination. Use a mock for an isolated test with a synthetic Task response. Callback Tasks, Activities, Parallel and Map require a mock. Mock payload validation covers selected response fields for Lambda, DynamoDB and Glue. Full AWS service-model validation and JSONPath workflow variables remain outside this subset.
 
 ```sh
 export AWS_DISABLE_HOST_PREFIX_INJECTION=true
@@ -28,7 +28,7 @@ Use `list-map-runs --execution-arn "$EXECUTION_ARN"`, `describe-map-run --map-ru
 
 ## Synchronous Express
 
-Create a machine with `--type EXPRESS` and call `start-sync-execution`. The signed response includes terminal status and output or error. Workflow failures and workflow timeouts return HTTP 200. Set SDK and reverse-proxy timeouts to accommodate the workflow, up to five minutes. The listener admits up to 64 simultaneous Express requests per process.
+Create a machine with `--type EXPRESS` and call `start-sync-execution`. The signed response includes terminal status and output or error. Billing details report local elapsed time in 100 ms units and the 64 MiB AWS minimum as an estimate. Workflow failures and workflow timeouts return HTTP 200. Set SDK and reverse-proxy timeouts to accommodate the workflow, up to five minutes. The listener admits up to 64 simultaneous Express requests per process.
 
 ```sh
 export AWS_DISABLE_HOST_PREFIX_INJECTION=true
@@ -40,4 +40,4 @@ Each call has its own execution ARN and in-memory state. A repeated call can per
 
 ## Upgrade
 
-For standalone, stop the process and take a backup before replacing the executable. For a cluster, drain traffic and update all three voters together. Version 0.2 reads 0.1 snapshots and creates the new tables automatically. Keep a prior-version backup until the cluster has recovered and the upgrade is accepted. [Operations](operations.md)
+For standalone, stop the process and take a backup before replacing the executable. For a cluster, drain traffic and update all three voters together. This version reads older snapshots and adds resource tags and closed-task token records. Keep a prior-version backup until the cluster has recovered and the upgrade is accepted. [Operations](operations.md)

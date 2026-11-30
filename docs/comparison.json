@@ -4,9 +4,7 @@
       "fixture": "create-state-machine-rejects-unknown-aws-sdk-operation",
       "step": 2,
       "operation": "CreateStateMachine",
-      "differences": [
-        "$.message: value differs"
-      ]
+      "differences": []
     },
     {
       "fixture": "get-execution-history-max-results-bounds",

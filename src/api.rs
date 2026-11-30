@@ -10,6 +10,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, Uri},
     response::{IntoResponse, Response},
 };
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hmac::{Hmac, Mac};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -18,7 +19,7 @@ use std::sync::{Arc, atomic::Ordering};
 use uuid::Uuid;
 
 #[derive(Debug)]
-pub(crate) struct ApiError(pub String, pub String);
+pub(crate) struct ApiError(pub String, pub String, pub Option<String>);
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.1)
@@ -26,13 +27,77 @@ impl std::fmt::Display for ApiError {
 }
 impl std::error::Error for ApiError {}
 pub(crate) fn err(code: impl Into<String>, message: impl Into<String>) -> anyhow::Error {
-    anyhow!(ApiError(code.into(), message.into()))
+    anyhow!(ApiError(code.into(), message.into(), None))
+}
+pub(crate) fn validation_reason(message: impl Into<String>, reason: &'static str) -> anyhow::Error {
+    anyhow!(ApiError(
+        "ValidationException".into(),
+        message.into(),
+        Some(reason.into())
+    ))
 }
 pub(crate) fn invalid(m: &str) -> anyhow::Error {
     err("ValidationException", m)
 }
 pub(crate) fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
+    if p.get(k).is_none_or(Value::is_null) {
+        bail!(invalid(&format!(
+            "1 validation error detected: Value null at '{k}' failed to satisfy constraint: Member must not be null"
+        )));
+    }
     asl::string(p, k).map_err(|e| invalid(&e.to_string()))
+}
+pub(crate) fn length<'a>(p: &'a Value, key: &str, min: usize, max: usize) -> Result<&'a str> {
+    let text = string(p, key)?;
+    let size = text.chars().count();
+    if !(min..=max).contains(&size) {
+        let bound = if size < min {
+            format!("greater than or equal to {min}")
+        } else {
+            format!("less than or equal to {max}")
+        };
+        bail!(invalid(&format!(
+            "1 validation error detected: Value '{text}' at '{key}' failed to satisfy constraint: Member must have length {bound}"
+        )));
+    }
+    Ok(text)
+}
+pub(crate) fn pagination_limit(p: &Value, max: u64, default: u64) -> Result<u64> {
+    let key = "maxResults";
+    let Some(value) = p.get(key) else {
+        return Ok(default);
+    };
+    if value == 0 {
+        return Ok(default);
+    }
+    if let Some(n) = value.as_u64().filter(|n| *n <= max) {
+        return Ok(n);
+    }
+    if !value.is_i64() && !value.is_u64() {
+        bail!(invalid("maxResults must be an integer"));
+    }
+    let bound = if value.as_i64().is_some_and(|n| n < 0) {
+        "greater than or equal to 0".into()
+    } else {
+        format!("less than or equal to {max}")
+    };
+    bail!(invalid(&format!(
+        "1 validation error detected: Value '{value}' at '{key}' failed to satisfy constraint: Member must have value {bound}"
+    )));
+}
+pub(crate) fn encode_cursor(data: &str, mac: Hmac<Sha256>) -> String {
+    URL_SAFE_NO_PAD.encode(format!(
+        "{data}.{}",
+        hex::encode(mac.finalize().into_bytes())
+    ))
+}
+pub(crate) fn decode_cursor(token: &str) -> Option<String> {
+    // Old v0.2 clients may be holding the signed pre-upgrade representation.
+    if token.contains('.') {
+        Some(token.to_owned())
+    } else {
+        String::from_utf8(URL_SAFE_NO_PAD.decode(token).ok()?).ok()
+    }
 }
 pub(crate) fn name(s: &str) -> Result<()> {
     if s.is_empty()
@@ -41,14 +106,25 @@ pub(crate) fn name(s: &str) -> Result<()> {
             c.is_control() || c.is_whitespace() || "<>[]{}?*\u{22}#%\\^|~\u{60}$&,;:/".contains(c)
         })
     {
-        bail!(err("InvalidName", "invalid resource name"))
+        let escaped: String = s
+            .chars()
+            .flat_map(|c| match c {
+                '\x00'..='\x1f' if !matches!(c, '\t' | '\r' | '\n') => {
+                    ['^', char::from_u32(c as u32 + 64).unwrap()]
+                        .into_iter()
+                        .take(2)
+                }
+                _ => [c, '\0'].into_iter().take(1),
+            })
+            .collect();
+        bail!(err("InvalidName", format!("Invalid Name: '{escaped}'")))
     }
     Ok(())
 }
 pub(crate) fn arn<'a>(cfg: &Config, p: &'a Value, k: &str, kind: &str) -> Result<&'a str> {
-    let a = string(p, k)?;
-    let prefix = format!("arn:aws:states:{}:{}:{kind}:", cfg.region, cfg.account_id);
-    let pieces: Vec<_> = a.strip_prefix(&prefix).unwrap_or("").split(':').collect();
+    let a = length(p, k, 1, 256)?;
+    let rest = local_arn(cfg, a, kind)?;
+    let pieces: Vec<_> = rest.split(':').collect();
     if pieces.len() != if kind == "execution" { 2 } else { 1 }
         || pieces.iter().enumerate().any(|(i, s)| {
             if kind == "execution"
@@ -57,12 +133,51 @@ pub(crate) fn arn<'a>(cfg: &Config, p: &'a Value, k: &str, kind: &str) -> Result
             {
                 return name(machine).is_err() || name(label).is_err();
             }
-            name(s).is_err()
+            s.is_empty() || s.chars().any(|c| c.is_control() || c.is_whitespace())
         })
     {
         bail!(err("InvalidArn", format!("Invalid Arn: '{a}'")))
     }
     Ok(a)
+}
+pub(crate) fn local_arn<'a>(cfg: &Config, a: &'a str, kind: &str) -> Result<&'a str> {
+    let invalid_arn = |reason: String| err("InvalidArn", format!("Invalid Arn: '{reason}'"));
+    let mut parts = a.splitn(7, ':');
+    if !matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some("arn"), Some("aws"), Some("states"))
+    ) {
+        return Err(invalid_arn(format!("Invalid ARN prefix: {a}")));
+    }
+    let (Some(region), Some(account), Some(resource), Some(rest)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(invalid_arn(format!("Invalid ARN prefix: {a}")));
+    };
+    if region.is_empty() || account.is_empty() || rest.is_empty() {
+        return Err(invalid_arn(format!("Resource path not valid: {a}")));
+    }
+    if region != cfg.region {
+        return Err(invalid_arn(format!(
+            "Expected the ARN {a} to be within region ({}).",
+            cfg.region
+        )));
+    }
+    if resource != kind {
+        return Err(invalid_arn(format!(
+            "Resource type not valid in this context: {resource}"
+        )));
+    }
+    if account != cfg.account_id {
+        return Err(invalid_arn(a.to_owned()));
+    }
+    Ok(rest)
+}
+pub(crate) fn missing_execution(a: &str) -> anyhow::Error {
+    err(
+        "ExecutionDoesNotExist",
+        format!("Execution Does Not Exist: '{a}'"),
+    )
 }
 pub(crate) fn fields(p: &Value, allowed: &[&str]) -> Result<()> {
     if !p
@@ -74,18 +189,42 @@ pub(crate) fn fields(p: &Value, allowed: &[&str]) -> Result<()> {
     Ok(())
 }
 pub(crate) fn machine(db: &Connection, arn: &str) -> Result<(String, i64)> {
-    db.query_row(
-        "SELECT definition, coalesce(created_override,created) FROM machines LEFT JOIN machine_heads ON machine=arn WHERE arn=? AND coalesce(deleted,0)=0",
-        [arn],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )
-    .optional()?
-    .ok_or_else(|| {
-        err(
-            "StateMachineDoesNotExist",
-            format!("State Machine Does Not Exist: '{arn}'"),
+    let (doc, created, deleting) = machine_record(db, arn)?;
+    if deleting {
+        bail!(err(
+            "StateMachineDeleting",
+            format!("State Machine is being deleted: '{arn}'")
+        ));
+    }
+    Ok((doc, created))
+}
+pub(crate) fn machine_record(db: &Connection, arn: &str) -> Result<(String, i64, bool)> {
+    let row = db
+        .query_row(
+            "SELECT definition,coalesce(created_override,created),coalesce(deleted,0),
+            CASE WHEN deleted=1 THEN EXISTS(SELECT 1 FROM runs
+                WHERE json_extract(snapshot,'$.machine')=? AND phase!='closed') ELSE 0 END
+         FROM machines LEFT JOIN machine_heads ON machine=arn WHERE arn=?",
+            params![arn, arn],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            },
         )
-    })
+        .optional()?;
+    if let Some((doc, created, deleted, running)) = row
+        && (!deleted || running)
+    {
+        return Ok((doc, created, deleted));
+    }
+    Err(err(
+        "StateMachineDoesNotExist",
+        format!("State Machine Does Not Exist: '{arn}'"),
+    ))
 }
 fn cursor_mac(cfg: &Config, arn: &str, reverse: bool, include: bool, data: &str) -> Hmac<Sha256> {
     let mut mac = Hmac::new_from_slice(cfg.secret_key.as_bytes()).unwrap();
@@ -110,30 +249,11 @@ fn history(cfg: &Config, db: &Connection, r: &Run, p: &Value) -> Result<Value> {
     };
     let reverse = flag("reverseOrder", false)?;
     let include = flag("includeExecutionData", true)?;
-    let limit = match p.get("maxResults") {
-        None => 100,
-        Some(v) => match v.as_u64() {
-            Some(0) => 100,
-            Some(n @ 1..=1000) => n,
-            _ if v.is_i64() || v.is_u64() => {
-                let bound = if v.as_i64().is_some_and(|n| n < 0) {
-                    "greater than or equal to 0"
-                } else {
-                    "less than or equal to 1000"
-                };
-                bail!(invalid(&format!(
-                    "1 validation error detected: Value '{v}' at 'maxResults' failed to satisfy constraint: Member must have value {bound}"
-                )))
-            }
-            _ => bail!(invalid("maxResults must be an integer")),
-        },
-    };
-    let bad = || err("InvalidToken", "invalid or expired history token");
-    let (after, expires) = if let Some(token) = p.get("nextToken") {
-        let (data, sig) = token
-            .as_str()
-            .and_then(|s| s.split_once('.'))
-            .ok_or_else(bad)?;
+    let limit = pagination_limit(p, 1000, 100)?;
+    let bad = || err("InvalidToken", "Invalid Token");
+    let (after, expires) = if p.get("nextToken").is_some() {
+        let token = decode_cursor(length(p, "nextToken", 1, 1024)?).ok_or_else(bad)?;
+        let (data, sig) = token.split_once('.').ok_or_else(bad)?;
         let (id, expiry) = data.split_once('/').ok_or_else(bad)?;
         let expires: i64 = expiry.parse().map_err(|_| bad())?;
         if expires < now()
@@ -188,13 +308,9 @@ fn history(cfg: &Config, db: &Connection, r: &Run, p: &Value) -> Result<Value> {
     let mut response = json!({});
     if more {
         let data = format!("{}/{expires}", events.last().unwrap()["id"]);
-        response["nextToken"] = json!(format!(
-            "{data}.{}",
-            hex::encode(
-                cursor_mac(cfg, &r.arn, reverse, include, &data)
-                    .finalize()
-                    .into_bytes()
-            )
+        response["nextToken"] = json!(encode_cursor(
+            &data,
+            cursor_mac(cfg, &r.arn, reverse, include, &data)
         ));
     }
     response["events"] = Value::Array(events);
@@ -206,9 +322,21 @@ pub(crate) fn execution_input(p: &Value) -> Result<&str> {
     } else {
         "{}"
     };
-    if input.len() > 262144 || serde_json::from_str::<Value>(input).is_err() {
-        bail!(err("InvalidExecutionInput", "expected JSON up to 256 KiB"));
+    if input.len() > 262144 {
+        bail!(err(
+            "InvalidExecutionInput",
+            "execution input exceeds 256 KiB"
+        ));
     }
+    serde_json::from_str::<Value>(input).map_err(|e| {
+        err(
+            "InvalidExecutionInput",
+            format!(
+                "Invalid State Machine Execution Input: '{}'",
+                crate::diagnostics::json_error(input, &e)
+            ),
+        )
+    })?;
     Ok(input)
 }
 pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Result<Value> {
@@ -223,9 +351,14 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                     "type",
                     "publish",
                     "versionDescription",
+                    "tags",
+                    "loggingConfiguration",
+                    "tracingConfiguration",
+                    "encryptionConfiguration",
                 ],
             )?;
-            let n = string(p, "name")?;
+            crate::metadata::options(p)?;
+            let n = length(p, "name", 1, 80)?;
             name(n)?;
             let kind = p
                 .get("type")
@@ -235,7 +368,7 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
             if !matches!(kind, "STANDARD" | "EXPRESS") {
                 bail!(invalid("invalid state machine type"));
             }
-            let role = string(p, "roleArn")?;
+            let role = length(p, "roleArn", 1, 256)?;
             if role != cfg.role_arn {
                 bail!(err("AccessDeniedException", "role is not bound"))
             }
@@ -245,13 +378,24 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                 "arn:aws:states:{}:{}:stateMachine:{n}",
                 cfg.region, cfg.account_id
             );
-            if machine(tx, &a).is_ok() && crate::express::machine_type(tx, &a)? != kind {
+            let existed = match machine(tx, &a) {
+                Ok(_) => true,
+                Err(e)
+                    if e.downcast_ref::<ApiError>()
+                        .is_some_and(|e| e.0 == "StateMachineDoesNotExist") =>
+                {
+                    false
+                }
+                Err(e) => return Err(e),
+            };
+            if existed && crate::express::machine_type(tx, &a)? != kind {
                 bail!(err(
                     "StateMachineAlreadyExists",
                     "state machine already exists with different type"
                 ));
             }
             let date = catalog::create(cfg, tx, &a, raw)?;
+            crate::tags::create(tx, &a, p.get("tags"), existed)?;
             if kind == "EXPRESS" {
                 tx.execute(
                     "INSERT INTO express_machines VALUES(?) ON CONFLICT DO NOTHING",
@@ -268,26 +412,34 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
         }
         "DescribeStateMachine" => {
             fields(p, &["stateMachineArn", "includedData"])?;
-            let requested = string(p, "stateMachineArn")?;
-            let target = catalog::resolve(cfg, tx, requested, false)?;
+            let requested = length(p, "stateMachineArn", 1, 256)?;
+            let target = catalog::describe(cfg, tx, requested)?;
             let a = &target.machine;
             let (raw, date) = (&target.definition, target.created);
-            let mut response = json!({"stateMachineArn":requested,"name":a.rsplit(':').next(),"definition":raw,"roleArn":cfg.role_arn,"type":crate::express::machine_type(tx,a)?,"status":"ACTIVE","creationDate":seconds(date),"loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
+            let mut response = json!({"stateMachineArn":requested,"name":a.rsplit(':').next(),"definition":raw,"roleArn":cfg.role_arn,"type":crate::express::machine_type(tx,a)?,"status":if target.deleting { "DELETING" } else { "ACTIVE" },"creationDate":seconds(date),"loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
+            if let Some(version) = &target.version
+                && let Some(description) = catalog::version_description(tx, a, version)?
+            {
+                response["description"] = json!(description);
+            }
             if let Some(revision) = target.revision {
                 response["revisionId"] = json!(revision);
             }
-            match p.get("includedData") {
-                Some(v) if v == "METADATA_ONLY" => {
-                    response.as_object_mut().unwrap().remove("definition");
+            if crate::metadata::metadata_only(p)? {
+                response.as_object_mut().unwrap().remove("definition");
+            } else {
+                let document = serde_json::from_str(raw)?;
+                let references = crate::query::variable_references(&document);
+                if !references.is_empty() {
+                    response["variableReferences"] = json!(references);
                 }
-                Some(v) if v != "ALL_DATA" => bail!(invalid("invalid includedData")),
-                _ => {}
             }
             response
         }
         "StartExecution" => {
-            fields(p, &["stateMachineArn", "name", "input"])?;
-            let target = catalog::resolve(cfg, tx, string(p, "stateMachineArn")?, true)?;
+            fields(p, &["stateMachineArn", "name", "input", "traceHeader"])?;
+            let trace_header = crate::metadata::trace(p)?.map(str::to_owned);
+            let target = catalog::resolve(cfg, tx, length(p, "stateMachineArn", 1, 256)?, true)?;
             let a = target.machine.as_str();
             let raw = &target.definition;
             if crate::express::machine_type(tx, a)? == "EXPRESS" {
@@ -298,7 +450,7 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
             }
             let n = match p.get("name") {
                 None => new_id().to_string(),
-                Some(_) => string(p, "name")?.into(),
+                Some(_) => length(p, "name", 1, 80)?.into(),
             };
             name(&n)?;
             let input = execution_input(p)?;
@@ -347,6 +499,9 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                         .as_i64()
                         .map(|seconds| date + seconds * 1000),
                     ephemeral: false,
+                    trace_header,
+                    entered: None,
+                    variables: Default::default(),
                 };
                 r.save(tx)?;
                 let mut body = io("input", input);
@@ -386,8 +541,16 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                 }
                 "GetExecutionHistory" => history(cfg, tx, &r, p)?,
                 _ => {
-                    fields(p, &["executionArn"])?;
+                    fields(p, &["executionArn", "includedData"])?;
+                    let metadata_only = crate::metadata::metadata_only(p)?;
                     let mut v = json!({"executionArn":a,"stateMachineArn":r.machine,"name":r.name,"status":r.status,"startDate":seconds(r.start),"input":r.input,"inputDetails":{"included":true},"redriveCount":r.redrive_count});
+                    if metadata_only {
+                        v.as_object_mut().unwrap().remove("input");
+                        v.as_object_mut().unwrap().remove("inputDetails");
+                    }
+                    if let Some(header) = &r.trace_header {
+                        v["traceHeader"] = json!(header);
+                    }
                     if let Some(map) = &r.map_run {
                         v["mapRunArn"] = json!(map);
                     }
@@ -409,7 +572,7 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                     if let Some(t) = r.stop {
                         v["stopDate"] = json!(seconds(t));
                     }
-                    if r.status == "SUCCEEDED" {
+                    if r.status == "SUCCEEDED" && !metadata_only {
                         v["output"] = json!(r.data);
                         v["outputDetails"] = json!({"included":true});
                     }
@@ -431,6 +594,9 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
         }
         "CreateActivity" | "DeleteActivity" | "DescribeActivity" | "ListActivities"
         | "GetActivityTask" => crate::activity::apply(cfg, tx, op, p)?,
+        "ListTagsForResource" | "TagResource" | "UntagResource" => {
+            crate::tags::apply(cfg, tx, op, p)?
+        }
         "DescribeMapRun" | "ListMapRuns" | "UpdateMapRun" => crate::map_run::apply(cfg, tx, op, p)?,
         _ => catalog::apply(cfg, tx, op, p)?,
     };
@@ -454,6 +620,8 @@ fn writes(op: &str) -> bool {
             | "SendTaskFailure"
             | "SendTaskHeartbeat"
             | "UpdateMapRun"
+            | "TagResource"
+            | "UntagResource"
             | "CreateActivity"
             | "DeleteActivity"
             | "GetActivityTask"
@@ -496,7 +664,9 @@ pub(crate) async fn dispatch_one(app: &App, op: &str, p: Value) -> Result<Value>
             })?;
             match answer {
                 crate::cluster::Answer::Api(value) => value,
-                crate::cluster::Answer::Rejected(code, message) => return Err(err(code, message)),
+                crate::cluster::Answer::Rejected(code, message, reason) => {
+                    return Err(anyhow!(ApiError(code, message, reason)));
+                }
                 _ => return Err(unavailable()),
             }
         } else {
@@ -554,7 +724,7 @@ pub async fn request(
     let (status, v) = match result {
         Ok(v) => (StatusCode::OK, v),
         Err(e) => match e.downcast_ref::<ApiError>() {
-            Some(ApiError(code, message)) => (
+            Some(ApiError(code, message, reason)) => (
                 if matches!(
                     code.as_str(),
                     "InvalidSignatureException" | "AccessDeniedException"
@@ -565,7 +735,48 @@ pub async fn request(
                 } else {
                     StatusCode::BAD_REQUEST
                 },
-                json!({"__type":code,"message":message}),
+                {
+                    let qualified = match code.as_str() {
+                        "ValidationException"
+                            if message.contains("failed to satisfy constraint") =>
+                        {
+                            format!("com.amazon.coral.validate#{code}")
+                        }
+                        "InvalidArn"
+                        | "InvalidName"
+                        | "InvalidDefinition"
+                        | "InvalidExecutionInput"
+                        | "InvalidOutput"
+                        | "InvalidToken"
+                        | "InvalidLoggingConfiguration"
+                        | "InvalidEncryptionConfiguration"
+                        | "ResourceNotFound"
+                        | "ConflictException"
+                        | "ActivityDoesNotExist"
+                        | "ActivityAlreadyExists"
+                        | "StateMachineDoesNotExist"
+                        | "StateMachineAlreadyExists"
+                        | "StateMachineDeleting"
+                        | "StateMachineTypeNotSupported"
+                        | "ExecutionDoesNotExist"
+                        | "ExecutionAlreadyExists"
+                        | "ExecutionNotRedrivable"
+                        | "TaskTimedOut"
+                        | "TaskDoesNotExist"
+                        | "MissingRequiredParameter"
+                        | "TooManyTags"
+                        | "ValidationException"
+                        | "ServiceQuotaExceededException" => {
+                            format!("com.amazonaws.swf.service.v2.model#{code}")
+                        }
+                        _ => code.clone(),
+                    };
+                    let mut body = json!({"__type":qualified,"message":message});
+                    if let Some(reason) = reason {
+                        body["reason"] = json!(reason);
+                    }
+                    body
+                },
             ),
             None => {
                 eprintln!("storage error: {e:#}");

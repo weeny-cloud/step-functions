@@ -1,6 +1,6 @@
 # Standard release scope
 
-This page records the original Standard release, which implemented 24 of 37 CLI operations. Version 0.2 adds Activities, state testing, Distributed Map and Synchronous Express for 34 of 37 commands. [Version 0.2 operation guide](workers-map-express.md) [AWS CLI commands](https://docs.aws.amazon.com/cli/latest/reference/stepfunctions/)
+This page records the original Standard release, which implemented 24 of 37 CLI operations. See the README for the current API and language coverage. Version 0.2 adds Activities, state testing, Distributed Map and Synchronous Express for 34 of 37 commands. [Version 0.2 operation guide](workers-map-express.md) [AWS CLI commands](https://docs.aws.amazon.com/cli/latest/reference/stepfunctions/)
 
 | Area | Operations and behavior |
 | --- | --- |

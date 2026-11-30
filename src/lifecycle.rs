@@ -1,8 +1,8 @@
 use crate::{
     Config,
-    api::{arn, err, fields, invalid, string},
+    api::{arn, err, fields, invalid, missing_execution, string},
     engine, fanout,
-    store::{Run, now, seconds},
+    store::{Run, now, seconds, token_digest},
 };
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -40,8 +40,7 @@ pub fn not_redrivable(run: &Run) -> Option<String> {
 pub fn redrive(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
     fields(p, &["executionArn", "clientToken"])?;
     let arn = arn(cfg, p, "executionArn", "execution")?;
-    let mut run = Run::load(db, arn)?
-        .ok_or_else(|| err("ExecutionDoesNotExist", "execution does not exist"))?;
+    let mut run = Run::load(db, arn)?.ok_or_else(|| missing_execution(arn))?;
     let token = p
         .get("clientToken")
         .map(|_| string(p, "clientToken"))
@@ -63,15 +62,22 @@ pub fn redrive(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
         }
     }
     if let Some(reason) = not_redrivable(&run) {
-        bail!(err("ExecutionNotRedrivable", reason));
+        bail!(err(
+            "ExecutionNotRedrivable",
+            format!("Execution {arn} invalid for redrive as: {reason}")
+        ));
     }
+    let failed = run.status == "FAILED";
     run.clear_task(db)?;
     run.status = "RUNNING".into();
     run.stop = None;
     run.error = None;
     run.cause = None;
+    let def: Value = serde_json::from_str(&run.definition(db)?)?;
     run.phase = if run.fanout.is_some() {
         "join"
+    } else if def["States"][&run.state]["Type"] == "Fail" && failed {
+        "retry"
     } else {
         "ready"
     }
@@ -97,6 +103,16 @@ pub fn redrive(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
     Ok(json!({"redriveDate":seconds(time)}))
 }
 
+fn task_timed_out(activity: Option<&str>) -> anyhow::Error {
+    err(
+        "TaskTimedOut",
+        activity.map_or_else(
+            || "Task Timed Out".into(),
+            |activity| format!("Task Timed Out: '{activity}'"),
+        ),
+    )
+}
+
 pub fn callback(db: &Connection, op: &str, p: &Value) -> Result<Value> {
     fields(
         p,
@@ -107,17 +123,41 @@ pub fn callback(db: &Connection, op: &str, p: &Value) -> Result<Value> {
         },
     )?;
     let token = string(p, "taskToken")?;
-    if token.is_empty() || token.len() > 2048 {
-        bail!(err("InvalidToken", "invalid task token"));
+    let length = token.chars().count();
+    if !(1..=2048).contains(&length) {
+        let (value, bound) = if length == 0 {
+            ("Value".to_owned(), "greater than or equal to 1")
+        } else {
+            (format!("Value '{token}'"), "less than or equal to 2048")
+        };
+        bail!(invalid(&format!(
+            "1 validation error detected: {value} at 'taskToken' failed to satisfy constraint: Member must have length {bound}"
+        )));
     }
-    let execution: String = db
+    let execution: Option<String> = db
         .query_row(
             "SELECT execution FROM task_tokens WHERE token=?",
             [token],
             |r| r.get(0),
         )
-        .optional()?
-        .ok_or_else(|| err("TaskDoesNotExist", "task token is unavailable"))?;
+        .optional()?;
+    let Some(execution) = execution else {
+        let closed = db
+            .query_row(
+                "SELECT activity,deleted FROM closed_task_tokens WHERE digest=?",
+                [token_digest(token)],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        return Err(match closed {
+            Some((Some(activity), true)) => err(
+                "TaskDoesNotExist",
+                format!("Activity Does Not Exist: '{activity}'"),
+            ),
+            Some((activity, _)) => task_timed_out(activity.as_deref()),
+            None => err("InvalidToken", "Invalid Token: 'Invalid token'"),
+        });
+    };
     let mut run = Run::load(db, &execution)?
         .ok_or_else(|| err("TaskDoesNotExist", "task token is unavailable"))?;
     let callback = run
@@ -126,7 +166,14 @@ pub fn callback(db: &Connection, op: &str, p: &Value) -> Result<Value> {
         .ok_or_else(|| err("TaskDoesNotExist", "task token is unavailable"))?;
     let time = now();
     if callback.due() <= time {
-        bail!(err("TaskTimedOut", "task token expired"));
+        let activity = db
+            .query_row(
+                "SELECT activity FROM activity_tasks WHERE execution=?",
+                [&execution],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        return Err(task_timed_out(activity.as_deref()));
     }
     match op {
         "SendTaskHeartbeat" => {
@@ -140,8 +187,12 @@ pub fn callback(db: &Connection, op: &str, p: &Value) -> Result<Value> {
             if output.len() > 262144 {
                 bail!(err("InvalidOutput", "output exceeds 256 KiB"));
             }
-            let output = serde_json::from_str(output)
-                .map_err(|_| err("InvalidOutput", "output must be JSON"))?;
+            let output = serde_json::from_str(output).map_err(|_| {
+                err(
+                    "InvalidOutput",
+                    format!("Invalid Output: '{output}' is not valid JSON."),
+                )
+            })?;
             engine::finish_task(db, &mut run, Ok(output))?;
         }
         _ => {

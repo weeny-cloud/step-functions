@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.0
+
+- Preserve JSONata Choice passthrough and match execution behavior for JSONata Fail and Catch in TestState. Reserve nesting space for assigned variables in persisted execution records.
+
+- Add durable state machine and Activity tags, broader JSONPath with intrinsic functions, and bounded JSONata evaluation with assignments that survive restart.
+- Align Activity heartbeat, closed-token errors, and SQS callback history with the tested AWS behavior.
+- Add alias names, zero redrive counts, version quotas, deletion status, and broader validation, pagination, and TestState inspection.
+- Verify the scheduled receipt across all four Weeny services, three-voter failover with snapshot recovery, and disk-full recovery on Linux.
+- Record AWS Emulator and LocalStack comparisons and remaining gaps. [Compatibility results](docs/compatibility-results.md)
+
 ## 0.2.0
 
 - Add Activity lifecycle and durable worker polling with existing task-token callbacks.

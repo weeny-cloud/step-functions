@@ -1,6 +1,6 @@
 use crate::{
     App,
-    api::{err, execution_input, fields, invalid, name, string},
+    api::{err, execution_input, fields, name, string},
     asl, catalog, engine,
     store::{Run, new_id, now, seconds},
     tasks,
@@ -61,17 +61,8 @@ pub async fn start(app: &App, p: Value) -> Result<Value> {
     {
         bail!(crate::api::unavailable());
     }
-    if p.get("traceHeader").is_some() {
-        let v = string(&p, "traceHeader")?;
-        if v.len() > 256 || v.bytes().any(|b| !b.is_ascii() || b.is_ascii_control()) {
-            bail!(invalid("invalid traceHeader"));
-        }
-    }
-    if p.get("includedData")
-        .is_some_and(|v| !matches!(v.as_str(), Some("ALL_DATA" | "METADATA_ONLY")))
-    {
-        bail!(invalid("invalid includedData"));
-    }
+    let trace = crate::metadata::trace(&p)?;
+    let metadata_only = crate::metadata::metadata_only(&p)?;
     let requested = string(&p, "stateMachineArn")?;
     let target = {
         let db = app.db.lock().unwrap();
@@ -79,7 +70,7 @@ pub async fn start(app: &App, p: Value) -> Result<Value> {
         if machine_type(&db, &target.machine)? != "EXPRESS" {
             bail!(err(
                 "StateMachineTypeNotSupported",
-                "StartSyncExecution requires an EXPRESS state machine"
+                "This operation is not supported by this type of state machine"
             ));
         }
         target
@@ -139,16 +130,31 @@ pub async fn start(app: &App, p: Value) -> Result<Value> {
         map_run: None,
         deadline_ms: Some(time + duration as i64 * 1000),
         ephemeral: true,
+        trace_header: None,
+        entered: None,
+        variables: Default::default(),
     };
     run.save(&db)?;
     let cap = tokio::time::Instant::now() + Duration::from_secs(duration);
     let result = tokio::time::timeout_at(cap, drive(app, &mut db, &execution)).await;
-    let mut response = json!({"executionArn":execution,"stateMachineArn":run.machine,"name":run.name,"startDate":seconds(time),"stopDate":seconds(now()),
-        "input":input,"inputDetails":{"included":true}});
+    let stop = now();
+    let billed_ms = (stop.saturating_sub(time).max(1) as u64).div_ceil(100) * 100;
+    let mut response = json!({"executionArn":execution,"stateMachineArn":run.machine,"name":run.name,"startDate":seconds(time),"stopDate":seconds(stop),
+        "input":input,"inputDetails":{"included":true},
+        "billingDetails":{"billedDurationInMilliseconds":billed_ms,"billedMemoryUsedInMB":64}});
+    if metadata_only {
+        response.as_object_mut().unwrap().remove("input");
+        response.as_object_mut().unwrap().remove("inputDetails");
+    } else {
+        response["outputDetails"] = json!({"included":true});
+    }
+    if let Some(trace) = trace {
+        response["traceHeader"] = json!(trace);
+    }
     match result {
         Ok(Ok(run)) => {
             response["status"] = json!(run.status);
-            if run.status == "SUCCEEDED" {
+            if run.status == "SUCCEEDED" && !metadata_only {
                 response["output"] = json!(run.data);
                 response["outputDetails"] = json!({"included":true});
             }
