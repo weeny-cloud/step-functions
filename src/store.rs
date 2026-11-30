@@ -7,19 +7,32 @@ use std::cell::Cell;
 use uuid::Uuid;
 
 thread_local! {
-    static COMMAND_CLOCK: Cell<Option<(i64, Uuid, u64)>> = const { Cell::new(None) };
+    static COMMAND_CLOCK: Cell<Option<(i64, Uuid, u64, bool)>> = const { Cell::new(None) };
 }
 
-pub fn with_command<T>(timestamp: i64, seed: Uuid, apply: impl FnOnce() -> T) -> T {
+pub fn with_command<T>(
+    timestamp: i64,
+    seed: Uuid,
+    standard_runtime: bool,
+    apply: impl FnOnce() -> T,
+) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             COMMAND_CLOCK.set(None);
         }
     }
-    assert!(COMMAND_CLOCK.replace(Some((timestamp, seed, 0))).is_none());
+    assert!(
+        COMMAND_CLOCK
+            .replace(Some((timestamp, seed, 0, standard_runtime)))
+            .is_none()
+    );
     let _reset = Reset;
     apply()
+}
+
+pub fn standard_runtime() -> bool {
+    COMMAND_CLOCK.get().is_none_or(|clock| clock.3)
 }
 
 pub fn new_task_token() -> String {
@@ -60,10 +73,10 @@ pub fn now() -> i64 {
 }
 
 pub fn new_id() -> Uuid {
-    let Some((time, seed, counter)) = COMMAND_CLOCK.get() else {
+    let Some((time, seed, counter, standard_runtime)) = COMMAND_CLOCK.get() else {
         return Uuid::new_v4();
     };
-    COMMAND_CLOCK.set(Some((time, seed, counter + 1)));
+    COMMAND_CLOCK.set(Some((time, seed, counter + 1, standard_runtime)));
     let hash = Sha256::new()
         .chain_update(seed.as_bytes())
         .chain_update(counter.to_be_bytes())
@@ -151,6 +164,8 @@ pub struct Run {
     pub trace_header: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entered: Option<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_created: Option<i64>,
     #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
     pub variables: serde_json::Map<String, Value>,
 }
@@ -235,9 +250,24 @@ impl Run {
             )?)
         }
     }
+    pub fn maximum_deadline(&self) -> i64 {
+        self.start.saturating_add(365 * 86_400_000i64)
+    }
     pub fn deadline(&self) -> i64 {
-        self.deadline_ms
-            .unwrap_or_else(|| self.start.saturating_add(365 * 86_400_000i64))
+        let maximum = self.maximum_deadline();
+        let deadline = self.deadline_ms.unwrap_or(maximum);
+        if standard_runtime() {
+            deadline.min(maximum)
+        } else {
+            deadline
+        }
+    }
+    pub fn restart_deadline(&mut self, doc: &Value, time: i64, parent: Option<i64>) {
+        self.deadline_ms = doc["TimeoutSeconds"]
+            .as_i64()
+            .map(|seconds| time.saturating_add(seconds.saturating_mul(1000)))
+            .map(|due| parent.map_or(due, |parent| due.min(parent)))
+            .or(parent);
     }
     pub fn expired(&mut self, db: &Connection) -> Result<bool> {
         if now() < self.deadline() {
@@ -250,7 +280,10 @@ impl Run {
             Some(
                 if self.ephemeral {
                     "Express execution exceeded its time limit"
-                } else if self.deadline_ms.is_some() {
+                } else if self
+                    .deadline_ms
+                    .is_some_and(|due| !standard_runtime() || due < self.maximum_deadline())
+                {
                     "Execution exceeded its configured time limit"
                 } else {
                     "Standard execution reached one year"
@@ -277,6 +310,29 @@ impl Run {
             .optional()?;
         Ok(raw.map(|v| serde_json::from_str(&v)).transpose()?)
     }
+    pub fn belongs_to_machine(&self, created: i64) -> bool {
+        self.machine_created
+            .map_or(self.start >= created, |original| original == created)
+    }
+    pub fn load_current(db: &Connection, arn: &str) -> Result<Option<Self>> {
+        let Some(run) = Self::load(db, arn)? else {
+            return Ok(None);
+        };
+        if !standard_runtime() {
+            return Ok(Some(run));
+        }
+        let created = db
+            .query_row(
+                "SELECT coalesce(created_override,created) FROM machines
+                 LEFT JOIN machine_heads ON machine=arn WHERE arn=?",
+                [&run.machine],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(created
+            .filter(|&created| run.belongs_to_machine(created))
+            .map(|_| run))
+    }
     pub fn clear_task(&mut self, db: &Connection) -> Result<()> {
         if self.callback.take().is_some() {
             let activity = db
@@ -295,6 +351,16 @@ impl Run {
         Ok(())
     }
     pub fn event(&mut self, db: &Connection, kind: &str, detail: &str, body: Value) -> Result<()> {
+        self.event_at(db, kind, detail, body, now())
+    }
+    pub fn event_at(
+        &mut self,
+        db: &Connection,
+        kind: &str,
+        detail: &str,
+        body: Value,
+        time: i64,
+    ) -> Result<()> {
         if self.ephemeral {
             self.last += 1;
             return Ok(());
@@ -319,7 +385,7 @@ impl Run {
         };
         self.last = tail + 1;
         let mut event =
-            json!({"id":self.last,"previousEventId":prev,"type":kind,"timestamp":seconds(now())});
+            json!({"id":self.last,"previousEventId":prev,"type":kind,"timestamp":seconds(time)});
         if !detail.is_empty() {
             event[detail] = body;
         }

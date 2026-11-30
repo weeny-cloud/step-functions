@@ -142,6 +142,17 @@ pub(crate) fn matches(rule: &Value, code: &str) -> bool {
                 && !matches!(code, "States.Timeout" | "States.DataLimitExceeded"))
     })
 }
+
+fn retry_backoff(rule: &Value, retries: u64) -> f64 {
+    let interval = rule["IntervalSeconds"].as_u64().unwrap_or(1) as f64;
+    let rate = rule["BackoffRate"].as_f64().unwrap_or(2.0);
+    interval * rate.powf(retries as f64)
+}
+
+pub(crate) fn retry_delay_seconds(rule: &Value, retries: u64) -> u64 {
+    (retry_backoff(rule, retries) as u64).min(rule["MaxDelaySeconds"].as_u64().unwrap_or(u64::MAX))
+}
+
 pub(crate) fn handle_failure(
     db: &Connection,
     r: &mut Run,
@@ -191,16 +202,14 @@ pub(crate) fn handle_failure(
         for (i, h) in rules.iter().enumerate() {
             if matches(h, &code) {
                 if r.retries[i] < h["MaxAttempts"].as_u64().unwrap_or(3) {
-                    let interval = h["IntervalSeconds"].as_u64().unwrap_or(1) as f64;
-                    let mut delay = interval
-                        * h["BackoffRate"]
-                            .as_f64()
-                            .unwrap_or(2.0)
-                            .powf(r.retries[i] as f64)
-                        * 1000.0;
-                    if let Some(max) = h["MaxDelaySeconds"].as_u64() {
-                        delay = delay.min(max as f64 * 1000.0);
-                    }
+                    let mut delay = if crate::store::standard_runtime() {
+                        retry_delay_seconds(h, r.retries[i]) as f64 * 1000.0
+                    } else {
+                        let delay = retry_backoff(h, r.retries[i]) * 1000.0;
+                        h["MaxDelaySeconds"]
+                            .as_u64()
+                            .map_or(delay, |cap| delay.min(cap as f64 * 1000.0))
+                    };
                     if h["JitterStrategy"] == "FULL" {
                         let sample = (new_id().as_u128() >> 64) as u64;
                         delay *= (sample as f64) / (u64::MAX as f64);
@@ -431,6 +440,7 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
                 claim: r.last,
                 resource: resource.into(),
                 started: r.start,
+                machine_created: r.machine_created,
                 execution_id: r.execution_id().to_owned(),
                 timeout_ms: timeout.map(|ms| ms as u64),
                 parameters: p,
@@ -626,7 +636,11 @@ fn complete(db: &Connection, call: &Call, outcome: Outcome) -> Result<()> {
     let Some(mut r) = Run::load(db, &call.execution)? else {
         return Ok(());
     };
-    if r.phase != "inflight" || r.last != call.claim || r.start != call.started {
+    if r.phase != "inflight"
+        || r.last != call.claim
+        || r.start != call.started
+        || r.machine_created != call.machine_created
+    {
         return Ok(());
     }
     if !r.expired(db)? {

@@ -1,6 +1,8 @@
 """Signed regressions for compatibility fixes found by the public AWS suite."""
 
 import json
+import sqlite3
+from contextlib import closing
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -60,6 +62,84 @@ class Compatibility(unittest.TestCase):
         server.start()
         with self.assertRaises(client.exceptions.TaskTimedOut):
             client.send_task_success(taskToken=task["taskToken"], output="{}")
+
+    def test_redrive_renews_timed_out_execution_and_preserves_successful_steps(self):
+        server, client = self.server, self.server.client
+        activity = client.create_activity(name="timed-worker")["activityArn"]
+        definition = {"StartAt": "Before", "TimeoutSeconds": 2, "States": {
+            "Before": {"Type": "Pass", "Next": "Work"},
+            "Work": {"Type": "Task", "Resource": activity, "End": True},
+        }}
+        machine = client.create_state_machine(name="timed", roleArn=ROLE, definition=json.dumps(definition))["stateMachineArn"]
+        execution = server.run(machine)
+        old_task = client.get_activity_task(activityArn=activity)
+        first = server.finished(execution)
+        self.assertEqual((first["status"], first["redriveStatus"]), ("TIMED_OUT", "REDRIVABLE"))
+        with self.assertRaises(client.exceptions.TaskTimedOut):
+            client.send_task_success(taskToken=old_task["taskToken"], output="{}")
+        server.kill()
+        server.start()
+        first_retry = client.redrive_execution(executionArn=execution, clientToken="first")
+        self.assertEqual(client.redrive_execution(executionArn=execution, clientToken="first")["redriveDate"], first_retry["redriveDate"])
+        second = server.finished(execution)
+        self.assertEqual((second["status"], second["redriveCount"]), ("TIMED_OUT", 1))
+        second_retry = client.redrive_execution(executionArn=execution)
+        new_task = client.get_activity_task(activityArn=activity)
+        self.assertNotEqual(new_task["taskToken"], old_task["taskToken"])
+        client.send_task_success(taskToken=new_task["taskToken"], output='{"resumed":true}')
+        done = server.finished(execution)
+        self.assertEqual((done["status"], done["redriveCount"], done["startDate"]), ("SUCCEEDED", 2, first["startDate"]))
+        history = server.history(execution)
+        types = [event["type"] for event in history]
+        self.assertEqual(types.count("PassStateEntered"), 1)
+        self.assertEqual(types.count("ActivityScheduled"), 3)
+        self.assertEqual(types.count("ExecutionTimedOut"), 2)
+        self.assertEqual([e["timestamp"] for e in history if e["type"] == "ExecutionRedriven"],
+                         [first_retry["redriveDate"], second_retry["redriveDate"]])
+
+    def test_recreated_machine_hides_legacy_executions_and_reuses_names(self):
+        server, client = self.server, self.server.client
+        definition = {"Task": {"Type": "Fail", "Error": "Original"}}
+        machine = server.create(definition, "reused")
+        first = server.run(machine, "same")
+        second = server.run(machine, "other")
+        for execution in (first, second):
+            self.assertEqual(server.finished(execution)["status"], "FAILED")
+        client.redrive_execution(executionArn=first, clientToken="old-token")
+        self.assertEqual(server.finished(first)["redriveCount"], 1)
+        server.kill()
+        with closing(sqlite3.connect(server.directory / "data/workflow.sqlite")) as connection, connection:
+            connection.execute("UPDATE runs SET snapshot=json_remove(snapshot,'$.machine_created')")
+        server.start()
+        self.assertEqual(len(client.list_executions(stateMachineArn=machine)["executions"]), 2)
+        client.delete_state_machine(stateMachineArn=machine)
+        with self.assertRaises(client.exceptions.ExecutionNotRedrivable):
+            client.redrive_execution(executionArn=second)
+        self.assertEqual(server.create({"Task": {"Type": "Succeed"}}, "reused"), machine)
+        server.kill()
+        server.start()
+        self.assertEqual(client.list_executions(stateMachineArn=machine)["executions"], [])
+        for operation in (client.describe_execution, client.describe_state_machine_for_execution, client.get_execution_history):
+            with self.assertRaises(client.exceptions.ExecutionDoesNotExist):
+                operation(executionArn=first)
+        self.assertEqual(server.run(machine, "same"), first)
+        self.assertEqual(server.finished(first)["redriveCount"], 0)
+        self.assertEqual([e["name"] for e in client.list_executions(stateMachineArn=machine)["executions"]], ["same"])
+        self.assertEqual([e["id"] for e in server.history(first)], [1, 2, 3, 4])
+
+    def test_retry_inspection_truncates_fractional_backoff_before_scheduling(self):
+        state = {"Type": "Task", "Resource": "arn:aws:states:::sqs:sendMessage", "End": True,
+                 "Retry": [{"ErrorEquals": ["Custom.Error"], "IntervalSeconds": 5,
+                            "BackoffRate": 1.5, "MaxDelaySeconds": 10}]}
+        for prior_attempts, expected in enumerate((5, 7, 10)):
+            with self.subTest(prior_attempts=prior_attempts):
+                result = self.server.client.test_state(
+                    definition=json.dumps(state), input="{}", inspectionLevel="DEBUG",
+                    mock={"errorOutput": {"error": "Custom.Error", "cause": "retry"}},
+                    stateConfiguration={"retrierRetryCount": prior_attempts},
+                )
+                self.assertEqual(result["status"], "RETRIABLE")
+                self.assertEqual(result["inspectionData"]["errorDetails"]["retryBackoffIntervalSeconds"], expected)
 
     def test_jsonata_assignments_survive_restart_and_use_entry_values(self):
         server = self.server

@@ -457,7 +457,10 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
             let execution = format!("{}:{n}", a.replacen(":stateMachine:", ":execution:", 1));
             let mut date = now();
             let old = Run::load(tx, &execution)?;
-            if let Some(old) = old.filter(|r| r.stop.is_none_or(|t| t > date - 90 * 86400000i64)) {
+            if let Some(old) = old.filter(|r| {
+                (!crate::store::standard_runtime() || r.belongs_to_machine(target.created))
+                    && r.stop.is_none_or(|t| t > date - 90 * 86400000i64)
+            }) {
                 if old.status != "RUNNING" || old.input != input {
                     bail!(err(
                         "ExecutionAlreadyExists",
@@ -495,14 +498,14 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                     branch: None,
                     fanout: None,
                     map_run: None,
-                    deadline_ms: def["TimeoutSeconds"]
-                        .as_i64()
-                        .map(|seconds| date + seconds * 1000),
+                    deadline_ms: None,
                     ephemeral: false,
                     trace_header,
                     entered: None,
+                    machine_created: crate::store::standard_runtime().then_some(target.created),
                     variables: Default::default(),
                 };
+                r.restart_deadline(&def, date, None);
                 r.save(tx)?;
                 let mut body = io("input", input);
                 body["roleArn"] = json!(cfg.role_arn);
@@ -513,7 +516,7 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
         }
         "GetExecutionHistory" | "DescribeExecution" | "StopExecution" => {
             let a = arn(cfg, p, "executionArn", "execution")?;
-            let mut r = Run::load(tx, a)?.ok_or_else(|| {
+            let mut r = Run::load_current(tx, a)?.ok_or_else(|| {
                 err(
                     "ExecutionDoesNotExist",
                     format!("Execution Does Not Exist: '{a}'"),
@@ -563,7 +566,7 @@ pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Resul
                     if let Some(t) = r.redrive_date {
                         v["redriveDate"] = json!(seconds(t));
                     }
-                    if let Some(reason) = crate::lifecycle::not_redrivable(&r) {
+                    if let Some(reason) = crate::lifecycle::not_redrivable(tx, &r, now())? {
                         v["redriveStatus"] = json!("NOT_REDRIVABLE");
                         v["redriveStatusReason"] = json!(reason);
                     } else {

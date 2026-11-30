@@ -179,8 +179,8 @@ pub fn abort(db: &Connection, frame: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn resume(db: &Connection, id: &str) -> Result<()> {
-    db.execute("UPDATE map_runs SET status='RUNNING',stop=NULL,redrive_count=redrive_count+1,redrive_date=?2 WHERE arn=?1 AND status!='RUNNING'",params![id,now()])?;
+pub fn resume(db: &Connection, id: &str, time: i64) -> Result<()> {
+    db.execute("UPDATE map_runs SET status='RUNNING',stop=NULL,redrive_count=redrive_count+1,redrive_date=?2 WHERE arn=?1 AND status!='RUNNING'",params![id,time])?;
     Ok(())
 }
 
@@ -197,17 +197,20 @@ pub fn lookup(cfg: &Config, db: &Connection, id: &str) -> Result<()> {
             format!("Invalid Arn: 'Resource path not valid: {id}'")
         ));
     }
-    if !db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM map_runs WHERE arn=?)",
-        [id],
-        |r| r.get::<_, bool>(0),
-    )? {
-        bail!(err(
-            "ResourceNotFound",
-            format!("Resource not found: '{id}'")
-        ));
+    let parent: Option<String> = db
+        .query_row("SELECT parent FROM map_runs WHERE arn=?", [id], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    if let Some(parent) = parent
+        && Run::load_current(db, &parent)?.is_some()
+    {
+        return Ok(());
     }
-    Ok(())
+    bail!(err(
+        "ResourceNotFound",
+        format!("Resource not found: '{id}'")
+    ));
 }
 
 fn counts(db: &Connection, id: &str) -> Result<Value> {
@@ -244,7 +247,7 @@ pub fn apply(cfg: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
         "ListMapRuns" => {
             fields(p, &["executionArn", "maxResults", "nextToken"])?;
             let parent = arn(cfg, p, "executionArn", "execution")?;
-            let run = Run::load(db, parent)?.ok_or_else(|| missing_execution(parent))?;
+            let run = Run::load_current(db, parent)?.ok_or_else(|| missing_execution(parent))?;
             list_page(db,cfg,op,p,("mapRuns","WITH results AS (
                 SELECT printf('%020d:',9999999999999999-start)||arn AS cursor,arn,start,stop FROM map_runs WHERE parent=?
                 ) SELECT cursor,arn,start,stop FROM results WHERE cursor>? ORDER BY cursor LIMIT ?"),
