@@ -566,16 +566,10 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
             let ctx = context(db, r, false)?;
             let (error, cause) = if jsonata {
                 let eval = query::Eval::new(&r.variables, ctx, &raw, None, None);
-                let field = |key| -> Result<Option<String>> {
-                    eval.field(s, key)?
-                        .map(|v| {
-                            v.as_str()
-                                .map(str::to_owned)
-                                .ok_or_else(|| query::error(key, "expected a string"))
-                        })
-                        .transpose()
-                };
-                (evaluate!(field("Error")), evaluate!(field("Cause")))
+                (
+                    evaluate!(eval.string_field(s, "Error")),
+                    evaluate!(eval.string_field(s, "Cause")),
+                )
             } else {
                 (
                     evaluate!(asl::fail_value(s, &raw, &ctx, "Error", "ErrorPath")),

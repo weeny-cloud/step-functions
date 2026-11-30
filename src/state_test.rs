@@ -6,7 +6,7 @@ use crate::{
     tasks::{self, Call, Outcome},
 };
 use anyhow::{Result, bail};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::time::Duration;
 
 fn document(raw: &str, selected: Option<&str>) -> Result<Value> {
@@ -106,10 +106,10 @@ fn mock_result(mock: Option<&Value>) -> Result<Option<Outcome>> {
 
 fn failure(
     state: &Value,
-    raw: Value,
-    code: String,
-    cause: String,
+    raw: &Value,
+    (code, cause): (String, String),
     retries: u64,
+    jsonata_context: Option<(&Map<String, Value>, &Value)>,
     inspect: &mut Value,
 ) -> Value {
     let mut response = json!({"status":"FAILED","error":code,"cause":cause});
@@ -142,19 +142,41 @@ fn failure(
             .iter()
             .enumerate()
             .find(|(_, rule)| engine::matches(rule, &code))
-    }) && let Ok(value) = asl::merge(
-        raw,
-        json!({"Error":code,"Cause":cause}),
-        rule.get("ResultPath"),
-    )
-    .and_then(|x| asl::encoded(&x))
-    {
+    }) {
+        let details = json!({"Error":code,"Cause":cause});
+        let caught = if let Some((variables, context)) = jsonata_context {
+            let eval = query::Eval::new(variables, context.clone(), raw, None, Some(&details));
+            eval.field(rule, "Output")
+                .map(|output| output.unwrap_or(details))
+        } else {
+            asl::merge(raw.clone(), details, rule.get("ResultPath"))
+        };
         inspect["errorDetails"] = json!({"catchIndex":index});
-        response["status"] = json!("CAUGHT_ERROR");
-        response["nextState"] = rule["Next"].clone();
-        response["output"] = json!(value);
+        match caught.and_then(|value| asl::encoded(&value)) {
+            Ok(value) => {
+                response["status"] = json!("CAUGHT_ERROR");
+                response["nextState"] = rule["Next"].clone();
+                response["output"] = json!(value);
+            }
+            Err(error) => {
+                response["error"] = json!(evaluation_code(&error));
+                response["cause"] = json!(error.to_string());
+            }
+        }
     }
     response
+}
+
+fn evaluation_code(error: &anyhow::Error) -> &'static str {
+    if error.is::<asl::PayloadLimit>() {
+        "States.DataLimitExceeded"
+    } else if error.is::<query::QueryError>() {
+        "States.QueryEvaluationError"
+    } else if error.is::<asl::ResultPathConflict>() {
+        "States.ReferencePathConflict"
+    } else {
+        "States.Runtime"
+    }
 }
 
 fn state_count(configuration: &Value, key: &str) -> Result<Option<u64>> {
@@ -359,6 +381,7 @@ pub async fn test(app: &App, p: Value) -> Result<Value> {
         }
     }
     let mut inspect = json!({"input":input});
+    let jsonata_context = jsonata.then_some((&variables, &ctx));
     let deadline = tokio::time::Instant::now() + Duration::from_secs(300);
     let evaluated = async {
         let effective = asl::select(&raw, state.get("InputPath"))?;
@@ -473,10 +496,10 @@ pub async fn test(app: &App, p: Value) -> Result<Value> {
                     Err((code, cause)) => {
                         return Ok(failure(
                             &state,
-                            raw.clone(),
-                            code,
-                            cause,
+                            &raw,
+                            (code, cause),
                             retries,
+                            jsonata_context,
                             &mut inspect,
                         ));
                     }
@@ -548,20 +571,26 @@ pub async fn test(app: &App, p: Value) -> Result<Value> {
                 effective
             }
             "Fail" => {
-                return Ok(json!({"status":"FAILED",
-                    "error":asl::fail_value(&state, &raw, &ctx, "Error", "ErrorPath")?.unwrap_or_default(),
-                    "cause":asl::fail_value(&state, &raw, &ctx, "Cause", "CausePath")?.unwrap_or_default(),
-                }));
+                let (error, cause) = if let Some(eval) = &eval {
+                    (
+                        eval.string_field(&state, "Error")?,
+                        eval.string_field(&state, "Cause")?,
+                    )
+                } else {
+                    (
+                        asl::fail_value(&state, &raw, &ctx, "Error", "ErrorPath")?,
+                        asl::fail_value(&state, &raw, &ctx, "Cause", "CausePath")?,
+                    )
+                };
+                return Ok(
+                    json!({"status":"FAILED","error":error.unwrap_or_default(),"cause":cause.unwrap_or_default()}),
+                );
             }
             _ => effective,
         };
         let output = if let Some(eval) = &eval {
-            eval.field(
-                rule.filter(|rule| rule.get("Output").is_some())
-                    .unwrap_or(&state),
-                "Output",
-            )?
-            .unwrap_or(output)
+            eval.field(rule.unwrap_or(&state), "Output")?
+                .unwrap_or(output)
         } else {
             asl::select(&output, state.get("OutputPath"))?
         };
@@ -579,25 +608,14 @@ pub async fn test(app: &App, p: Value) -> Result<Value> {
     let mut result = match tokio::time::timeout_at(deadline, evaluated).await {
         Ok(Ok(value)) => value,
         Ok(Err(e)) if e.is::<crate::api::ApiError>() => return Err(e),
-        Ok(Err(e)) => {
-            let code = if e.is::<asl::PayloadLimit>() {
-                "States.DataLimitExceeded"
-            } else if e.is::<query::QueryError>() {
-                "States.QueryEvaluationError"
-            } else if e.is::<asl::ResultPathConflict>() {
-                "States.ReferencePathConflict"
-            } else {
-                "States.Runtime"
-            };
-            failure(
-                &state,
-                raw,
-                code.into(),
-                e.to_string(),
-                retries,
-                &mut inspect,
-            )
-        }
+        Ok(Err(error)) => failure(
+            &state,
+            &raw,
+            (evaluation_code(&error).into(), error.to_string()),
+            retries,
+            jsonata_context,
+            &mut inspect,
+        ),
         Err(_) => {
             json!({"status":"FAILED","error":"States.Timeout","cause":"TestState exceeded five minutes"})
         }

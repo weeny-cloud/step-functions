@@ -370,6 +370,10 @@ fn template(v: &Value, input: Option<&Value>, ctx: &Value) -> Result<Value> {
 }
 /// Every committed payload must be readable by our JSON decoder after restart.
 pub fn encoded(v: &Value) -> Result<String> {
+    encoded_at_depth(v, 0)
+}
+
+pub(crate) fn encoded_at_depth(v: &Value, initial_depth: usize) -> Result<String> {
     let text = serde_json::to_string(v)?;
     if text.len() > 262144 {
         return Err(PayloadLimit.into());
@@ -381,7 +385,10 @@ pub fn encoded(v: &Value) -> Result<String> {
             _ => true,
         }
     }
-    ensure!(depth(v, 0), "state data exceeds JSON nesting limit");
+    ensure!(
+        depth(v, initial_depth),
+        "state data exceeds JSON nesting limit"
+    );
     Ok(text)
 }
 pub fn parameters(state: &Value, input: &Value, ctx: &Value, key: &str) -> Result<Value> {
@@ -1184,6 +1191,12 @@ mod tests {
             assert_eq!(
                 encoded(&value).is_ok(),
                 serde_json::from_str::<Value>(&value.to_string()).is_ok()
+            );
+            let variables = json!({"example":value});
+            let stored = json!({"variables":variables}).to_string();
+            assert_eq!(
+                encoded_at_depth(&variables, 1).is_ok(),
+                serde_json::from_str::<Value>(&stored).is_ok()
             );
         }
     }

@@ -99,6 +99,49 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(result["items"], [[1, 2], [3, 4]])
         self.assertRegex(result["reference"], r"^[0-9a-f-]{36}$")
 
+    def test_jsonata_choice_uses_only_the_selected_output(self):
+        server = self.server
+        client = server.client
+        choice = {
+            "Type": "Choice",
+            "QueryLanguage": "JSONata",
+            "Choices": [{"Condition": "{% $states.input.matched %}", "Next": "Done"}],
+            "Default": "Done",
+            "Output": {"route": "default"},
+        }
+        machine = server.create({"Route": choice, "Done": {"Type": "Succeed"}})
+        for matched in (True, False):
+            with self.subTest(matched=matched):
+                payload = {"matched": matched}
+                expected = payload if matched else {"route": "default"}
+                actual = server.finished(server.run(machine, f"route-{matched}", json.dumps(payload)))
+                self.assertEqual(json.loads(actual["output"]), expected)
+                tested = client.test_state(definition=json.dumps(choice), input=json.dumps(payload))
+                self.assertEqual(json.loads(tested["output"]), expected)
+
+    def test_test_state_evaluates_jsonata_fail_and_catch(self):
+        client = self.server.client
+        fail = {
+            "Type": "Fail", "QueryLanguage": "JSONata",
+            "Error": "{% $states.input.code %}", "Cause": "{% $states.input.cause %}",
+        }
+        response = client.test_state(definition=json.dumps(fail), input='{"code":"ReceiptFailed","cause":"skipped"}')
+        self.assertEqual((response["status"], response["error"], response["cause"]),
+                         ("FAILED", "ReceiptFailed", "skipped"))
+
+        task = {
+            "Type": "Task", "QueryLanguage": "JSONata",
+            "Resource": "arn:aws:states:::sqs:sendMessage", "End": True,
+            "Catch": [{"ErrorEquals": ["ReceiptError"], "Next": "Recover",
+                       "Output": {"code": "{% $states.errorOutput.Error %}", "id": "{% $states.input.id %}"}}],
+        }
+        response = client.test_state(
+            definition=json.dumps(task), input='{"id":7}',
+            mock={"errorOutput": {"error": "ReceiptError", "cause": "missing"}},
+        )
+        self.assertEqual((response["status"], response["nextState"]), ("CAUGHT_ERROR", "Recover"))
+        self.assertEqual(json.loads(response["output"]), {"code": "ReceiptError", "id": 7})
+
     def test_tag_updates_are_atomic_and_resource_deletion_clears_tags(self):
         server = self.server
         client = server.client

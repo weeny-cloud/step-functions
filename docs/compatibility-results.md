@@ -4,7 +4,7 @@ The verified Weeny workflow starts from a Scheduler occurrence, waits, queues a 
 
 ## Comparison results
 
-The 0.3 candidate used AWS Emulator v1.0.918 as the local reference and the public AWS evaluation suite at revision `5861b9208a1a9c5665cd634c68f00fb562bc7088`. Wire cases and the shared behavioral cohort used live emulator results. The full emulator behavioral score is from the release's published results. [AWS Emulator release](https://github.com/aws/aws-emulator/releases/tag/v1.0.918) · [Evaluation suite revision](https://github.com/aws/aws-emulator-evaluation-suite/tree/5861b9208a1a9c5665cd634c68f00fb562bc7088)
+The 0.3 comparison candidate (`326146b`) used AWS Emulator v1.0.918 as the local reference and the public AWS evaluation suite at revision `5861b9208a1a9c5665cd634c68f00fb562bc7088`. Wire cases and the shared behavioral cohort used live emulator results. The full emulator behavioral score is from the release's published results. The follow-up fixes for JSONata Choice, Fail, Catch, and persisted variables were verified in the release regression suite. [AWS Emulator release](https://github.com/aws/aws-emulator/releases/tag/v1.0.918) · [Evaluation suite revision](https://github.com/aws/aws-emulator-evaluation-suite/tree/5861b9208a1a9c5665cd634c68f00fb562bc7088)
 
 | Corpus | Weeny 0.2.0 | Weeny 0.3.0 candidate | AWS Emulator v1.0.918 |
 | --- | ---: | ---: | ---: |

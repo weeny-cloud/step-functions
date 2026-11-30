@@ -454,6 +454,17 @@ impl Eval {
         self.field_at(options, name, name)
     }
 
+    pub fn string_field(&self, options: &Value, name: &str) -> Result<Option<String>> {
+        self.field(options, name)?
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| error(name, "expected a string"))
+            })
+            .transpose()
+    }
+
     pub fn field_at(&self, options: &Value, name: &str, location: &str) -> Result<Option<Value>> {
         options
             .get(name)
@@ -483,16 +494,15 @@ pub fn transition(
     selection: Option<&Value>,
     default: Value,
 ) -> Result<Value> {
-    let output_source = selection
-        .filter(|v| v.get("Output").is_some())
-        .unwrap_or(state);
-    let output = eval.field(output_source, "Output")?.unwrap_or(default);
-    let assigned = eval.field(selection.unwrap_or(state), "Assign")?;
+    let selected = selection.unwrap_or(state);
+    let output = eval.field(selected, "Output")?.unwrap_or(default);
+    let assigned = eval.field(selected, "Assign")?;
     asl::encoded(&output)?;
     if let Some(Value::Object(assigned)) = assigned {
         let mut variables = run.variables.clone();
         variables.extend(assigned);
-        asl::encoded(&Value::Object(variables.clone()))?;
+        // Variables are stored inside the Run JSON object, unlike input and output strings.
+        asl::encoded_at_depth(&Value::Object(variables.clone()), 1)?;
         run.variables = variables;
     }
     Ok(output)
