@@ -428,7 +428,7 @@ pub enum Action {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Answer {
     Api(Value),
-    Rejected(String, String),
+    Rejected(String, String, Option<String>),
     Round(Vec<Call>, bool),
     Idle,
 }
@@ -448,9 +448,11 @@ pub fn apply(
                     Ok(Answer::Api(reply))
                 }
                 Err(e) => match e.downcast_ref::<api::ApiError>() {
-                    Some(api::ApiError(code, message)) => {
-                        Ok(Answer::Rejected(code.clone(), message.clone()))
-                    }
+                    Some(api::ApiError(code, message, reason)) => Ok(Answer::Rejected(
+                        code.clone(),
+                        message.clone(),
+                        reason.clone(),
+                    )),
                     None => Err(e),
                 },
             }

@@ -1,6 +1,6 @@
 use crate::{
     Config,
-    api::{arn, err, fields, invalid, string},
+    api::{arn, err, fields, invalid, length, local_arn, missing_execution},
     asl,
     catalog::list_page,
     store::{Run, new_id, now, seconds},
@@ -185,24 +185,27 @@ pub fn resume(db: &Connection, id: &str) -> Result<()> {
 }
 
 pub fn lookup(cfg: &Config, db: &Connection, id: &str) -> Result<()> {
-    let prefix = format!("arn:aws:states:{}:{}:mapRun:", cfg.region, cfg.account_id);
-    let valid = id
-        .strip_prefix(&prefix)
-        .and_then(|s| s.split_once(':'))
-        .is_some_and(|(s, n)| {
-            s.split_once('/').is_some_and(|(machine, label)| {
-                crate::api::name(machine).is_ok() && crate::api::name(label).is_ok()
-            }) && crate::api::name(n).is_ok()
-        });
+    let remainder = local_arn(cfg, id, "mapRun")?;
+    let valid = remainder.split_once(':').is_some_and(|(s, n)| {
+        s.split_once('/').is_some_and(|(machine, label)| {
+            crate::api::name(machine).is_ok() && crate::api::name(label).is_ok()
+        }) && crate::api::name(n).is_ok()
+    });
     if !valid {
-        bail!(err("InvalidArn", "invalid Map Run ARN"));
+        bail!(err(
+            "InvalidArn",
+            format!("Invalid Arn: 'Resource path not valid: {id}'")
+        ));
     }
     if !db.query_row(
         "SELECT EXISTS(SELECT 1 FROM map_runs WHERE arn=?)",
         [id],
         |r| r.get::<_, bool>(0),
     )? {
-        bail!(err("ResourceNotFound", "Map Run does not exist"));
+        bail!(err(
+            "ResourceNotFound",
+            format!("Resource not found: '{id}'")
+        ));
     }
     Ok(())
 }
@@ -241,8 +244,7 @@ pub fn apply(cfg: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
         "ListMapRuns" => {
             fields(p, &["executionArn", "maxResults", "nextToken"])?;
             let parent = arn(cfg, p, "executionArn", "execution")?;
-            let run = Run::load(db, parent)?
-                .ok_or_else(|| err("ExecutionDoesNotExist", "execution does not exist"))?;
+            let run = Run::load(db, parent)?.ok_or_else(|| missing_execution(parent))?;
             list_page(db,cfg,op,p,("mapRuns","WITH results AS (
                 SELECT printf('%020d:',9999999999999999-start)||arn AS cursor,arn,start,stop FROM map_runs WHERE parent=?
                 ) SELECT cursor,arn,start,stop FROM results WHERE cursor>? ORDER BY cursor LIMIT ?"),
@@ -257,7 +259,7 @@ pub fn apply(cfg: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
         }
         "DescribeMapRun" => {
             fields(p, &["mapRunArn"])?;
-            let id = string(p, "mapRunArn")?;
+            let id = length(p, "mapRunArn", 1, 2000)?;
             lookup(cfg, db, id)?;
             let (parent,status,start,stop,redrives,redrive_date)=db.query_row("SELECT parent,status,start,stop,redrive_count,redrive_date FROM map_runs WHERE arn=?",[id],
                 |r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,i64>(2)?,r.get::<_,Option<i64>>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<i64>>(5)?)))?;
@@ -284,7 +286,29 @@ pub fn apply(cfg: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                     "toleratedFailurePercentage",
                 ],
             )?;
-            let id = string(p, "mapRunArn")?;
+            let id = length(p, "mapRunArn", 1, 2000)?;
+            let required_number = |field, max| -> Result<Option<f64>> {
+                p.get(field).map(|value| {
+                    let value_number = value.as_f64().ok_or_else(|| invalid("expected numeric Map setting"))?;
+                    if !(0.0..=max).contains(&value_number) {
+                        let constraint = if value_number < 0.0 { "greater than or equal to 0".to_owned() }
+                            else { format!("less than or equal to {max}") };
+                        bail!(invalid(&format!("1 validation error detected: Value '{value}' at '{field}' failed to satisfy constraint: Member must have value {constraint}")));
+                    }
+                    Ok(value_number)
+                }).transpose()
+            };
+            let requested = required_number("maxConcurrency", MAX_CONCURRENCY as f64)?;
+            let count = required_number("toleratedFailureCount", i32::MAX as f64)?;
+            let percentage = required_number("toleratedFailurePercentage", 100.0)?;
+            for number in [requested, count].into_iter().flatten() {
+                if number.fract() != 0.0 {
+                    bail!(invalid(
+                        "map concurrency and failure count must be integers"
+                    ));
+                }
+            }
+
             lookup(cfg, db, id)?;
             let frame: Option<String> = db
                 .query_row(
@@ -297,26 +321,15 @@ pub fn apply(cfg: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 bail!(err("ValidationException", "Map Run is no longer running"));
             };
             let mut config = config(db, id)?;
-            if let Some(v) = p.get("maxConcurrency") {
-                let requested = v
-                    .as_u64()
-                    .filter(|n| *n <= MAX_CONCURRENCY)
-                    .ok_or_else(|| invalid("invalid maxConcurrency"))?;
-                config.concurrency = effective_concurrency(requested);
-                config.requested = (requested > 0).then_some(requested);
+            if let Some(requested) = requested {
+                config.concurrency = effective_concurrency(requested as u64);
+                config.requested = (requested > 0.0).then_some(requested as u64);
             }
-            if let Some(v) = p.get("toleratedFailureCount") {
-                config.count = Some(
-                    v.as_u64()
-                        .ok_or_else(|| invalid("invalid toleratedFailureCount"))?,
-                );
+            if let Some(count) = count {
+                config.count = Some(count as u64);
             }
-            if let Some(v) = p.get("toleratedFailurePercentage") {
-                config.percentage = Some(
-                    v.as_f64()
-                        .filter(|p| (0.0..=100.).contains(p))
-                        .ok_or_else(|| invalid("invalid toleratedFailurePercentage"))?,
-                );
+            if let Some(percentage) = percentage {
+                config.percentage = Some(percentage);
             }
             db.execute(
                 "UPDATE map_runs SET settings=?2 WHERE arn=?1",

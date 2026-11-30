@@ -75,7 +75,8 @@ class Catalog(unittest.TestCase):
         s.kill()
         s.start()
         s.client.delete_state_machine(stateMachineArn=a)
-        with self.assertRaises(s.client.exceptions.StateMachineDoesNotExist):
+        self.assertEqual(s.client.describe_state_machine(stateMachineArn=a)["status"], "DELETING")
+        with self.assertRaises(s.client.exceptions.StateMachineDeleting):
             s.run(a, "deleted")
         self.assertEqual(
             s.client.describe_state_machine_for_execution(executionArn=old_run)[
@@ -297,7 +298,7 @@ class Standard(unittest.TestCase):
         self.assertEqual(s.describe(first)["status"], "RUNNING")
         s.client.send_task_success(taskToken=token, output='{"receipt":"ok"}')
         self.assertEqual(json.loads(s.finished(first)["output"]), {"receipt": "ok"})
-        with self.assertRaises(s.client.exceptions.TaskDoesNotExist):
+        with self.assertRaises(s.client.exceptions.TaskTimedOut):
             s.client.send_task_success(taskToken=token, output="null")
         self.received.clear()
         second = s.run(machine, "two")

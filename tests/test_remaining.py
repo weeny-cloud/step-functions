@@ -92,7 +92,7 @@ class Remaining(unittest.TestCase):
             assert {"ActivityScheduled", "ActivityStarted", "ActivitySucceeded"} <= {
                 h["type"] for h in s.history(runs[order])
             }
-            with self.assertRaises(s.client.exceptions.TaskDoesNotExist):
+            with self.assertRaises(s.client.exceptions.TaskTimedOut):
                 s.client.send_task_success(taskToken=token, output="null")
         s.client.delete_activity(activityArn=activity)
         with self.assertRaises(s.client.exceptions.ActivityDoesNotExist):

@@ -1,6 +1,9 @@
 use crate::{
     Config,
-    api::{arn, err, fields, invalid, machine, name, string},
+    api::{
+        arn, decode_cursor, encode_cursor, err, fields, invalid, length, local_arn, machine,
+        machine_record, missing_execution, name, pagination_limit, string, validation_reason,
+    },
     asl,
     store::{Run, new_id, now, seconds},
 };
@@ -17,13 +20,43 @@ pub struct Target {
     pub revision: Option<String>,
     pub version: Option<String>,
     pub alias: Option<String>,
+    pub deleting: bool,
+}
+
+pub fn version_description(
+    db: &Connection,
+    machine: &str,
+    version_arn: &str,
+) -> Result<Option<String>> {
+    let version = version_arn
+        .rsplit(':')
+        .next()
+        .and_then(|v| v.parse::<i64>().ok());
+    Ok(db
+        .query_row(
+            "SELECT description FROM machine_versions WHERE machine=? AND version=?",
+            params![machine, version],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 pub fn definition_for(raw: &str, kind: &str) -> Result<()> {
     if raw.len() > 1048576 {
         bail!(err("InvalidDefinition", "definition exceeds 1 MiB"));
     }
-    let doc = serde_json::from_str(raw).map_err(|e| err("InvalidDefinition", e.to_string()))?;
+    let rejection = |error: anyhow::Error| {
+        let diagnostics = crate::diagnostics::diagnose(raw, false);
+        let detail = diagnostics
+            .first()
+            .map_or_else(|| error.to_string(), |d| d.message());
+        err(
+            "InvalidDefinition",
+            format!("Invalid State Machine Definition: '{detail}'"),
+        )
+    };
+    let doc = serde_json::from_str(raw).map_err(|e| rejection(e.into()))?;
     asl::validate(&doc)
         .and_then(|()| {
             if kind == "EXPRESS" {
@@ -32,24 +65,22 @@ pub fn definition_for(raw: &str, kind: &str) -> Result<()> {
                 Ok(())
             }
         })
-        .map_err(|e| err("InvalidDefinition", e.to_string()))
+        .map_err(rejection)
 }
 
 fn base_arn<'a>(app: &Config, target: &'a str) -> Result<(&'a str, Option<&'a str>)> {
-    let prefix = format!(
-        "arn:aws:states:{}:{}:stateMachine:",
-        app.region, app.account_id
-    );
-    let rest = target
-        .strip_prefix(&prefix)
-        .ok_or_else(|| err("InvalidArn", "invalid state machine ARN"))?;
+    let rest = local_arn(app, target, "stateMachine")?;
+    let invalid = || err("InvalidArn", format!("Invalid Arn: '{target}'"));
     let Some((machine, qualifier)) = rest.split_once(':') else {
-        name(rest)?;
+        name(rest).map_err(|_| invalid())?;
         return Ok((target, None));
     };
-    name(machine)?;
-    name(qualifier)?;
-    Ok((&target[..prefix.len() + machine.len()], Some(qualifier)))
+    name(machine).map_err(|_| invalid())?;
+    name(qualifier).map_err(|_| invalid())?;
+    Ok((
+        &target[..target.len() - qualifier.len() - 1],
+        Some(qualifier),
+    ))
 }
 
 pub fn resolve(
@@ -58,8 +89,27 @@ pub fn resolve(
     requested: &str,
     route_alias: bool,
 ) -> Result<Target> {
+    resolve_inner(app, db, requested, route_alias, false)
+}
+
+pub fn describe(app: &Config, db: &Connection, requested: &str) -> Result<Target> {
+    resolve_inner(app, db, requested, false, true)
+}
+
+fn resolve_inner(
+    app: &Config,
+    db: &Connection,
+    requested: &str,
+    route_alias: bool,
+    describe: bool,
+) -> Result<Target> {
     let (base, qualifier) = base_arn(app, requested)?;
-    let (original, created) = machine(db, base)?;
+    let (original, created, deleting) = if describe {
+        machine_record(db, base)?
+    } else {
+        let (original, created) = machine(db, base)?;
+        (original, created, false)
+    };
     let revision = match qualifier {
         Some(q) if q.bytes().all(|b| b.is_ascii_digit()) => {
             let version = q.parse::<i64>().map_err(|_| invalid("invalid version"))?;
@@ -69,7 +119,12 @@ pub fn resolve(
                 |r| r.get::<_, String>(0),
             )
             .optional()?
-            .ok_or_else(|| missing(requested))
+            .ok_or_else(|| {
+                err(
+                    "StateMachineDoesNotExist",
+                    format!("State Machine Version Does Not Exist: '{requested}'"),
+                )
+            })
             .map(Some)?
         }
         Some(_) if route_alias => {
@@ -95,6 +150,7 @@ pub fn resolve(
             )
             .optional()?,
     };
+    let revision = revision.filter(|id| !id.is_empty());
     let (definition, _updated) = match &revision {
         Some(id) => db.query_row(
             "SELECT definition,updated FROM revisions WHERE id=?",
@@ -111,6 +167,7 @@ pub fn resolve(
         revision,
         version,
         alias: None,
+        deleting,
     })
 }
 
@@ -133,7 +190,13 @@ fn put_revision(db: &Connection, machine: &str, raw: &str) -> Result<String> {
 
 pub fn create(app: &Config, db: &Connection, app_arn: &str, raw: &str) -> Result<i64> {
     match resolve(app, db, app_arn, false) {
-        Ok(old) if old.definition == raw => Ok(old.created),
+        Ok(old)
+            if old.definition == raw
+                || serde_json::from_str::<Value>(&old.definition)?
+                    == serde_json::from_str::<Value>(raw)? =>
+        {
+            Ok(old.created)
+        }
         Ok(_) => bail!(err(
             "StateMachineAlreadyExists",
             format!("State Machine Already Exists: '{app_arn}'")
@@ -161,7 +224,7 @@ pub fn create(app: &Config, db: &Connection, app_arn: &str, raw: &str) -> Result
 }
 
 fn role(app: &Config, value: &Value) -> Result<()> {
-    if value.get("roleArn").is_some() && string(value, "roleArn")? != app.role_arn {
+    if value.get("roleArn").is_some() && length(value, "roleArn", 1, 256)? != app.role_arn {
         bail!(err("AccessDeniedException", "role is not bound"));
     }
     Ok(())
@@ -201,6 +264,20 @@ fn publish(
     let (version, created) = match existing {
         Some(v) => v,
         None => {
+            let count: i64 = db.query_row(
+                "SELECT count(*) FROM machine_versions WHERE machine=?",
+                [machine],
+                |r| r.get(0),
+            )?;
+            if count >= 1000 {
+                bail!(err(
+                    "ServiceQuotaExceededException",
+                    format!(
+                        "Limit on maximum number of versions for state machine {} reached",
+                        machine.rsplit(':').next().unwrap_or(machine)
+                    )
+                ));
+            }
             let version = db.query_row("UPDATE machine_heads SET next_version=next_version+1 WHERE machine=? RETURNING next_version-1",
                 [machine], |r| r.get::<_,i64>(0))?;
             let created = now();
@@ -255,9 +332,14 @@ fn alias_row(db: &Connection, arn: &str) -> Result<Value> {
             },
         )
         .optional()?
-        .ok_or_else(|| missing(arn))?;
+        .ok_or_else(|| {
+            err(
+                "ResourceNotFound",
+                "Request references a resource that does not exist.",
+            )
+        })?;
     let routes: Value = serde_json::from_str(&row.0)?;
-    let mut v = json!({"stateMachineAliasArn":arn,"routingConfiguration":routes,"creationDate":seconds(row.2),"updateDate":seconds(row.3)});
+    let mut v = json!({"stateMachineAliasArn":arn,"name":arn.rsplit(':').next(),"routingConfiguration":routes,"creationDate":seconds(row.2),"updateDate":seconds(row.3)});
     if let Some(d) = row.1 {
         v["description"] = json!(d);
     }
@@ -270,29 +352,63 @@ fn routes(app: &Config, db: &Connection, base: &str, p: &Value) -> Result<String
         .filter(|x| (1..=2).contains(&x.len()))
         .ok_or_else(|| invalid("routingConfiguration requires one or two versions"))?;
     let mut used = std::collections::BTreeSet::new();
-    let mut sum = 0;
+    let mut weights = Vec::with_capacity(entries.len());
     for entry in entries {
         fields(entry, &["stateMachineVersionArn", "weight"])?;
         let version = string(entry, "stateMachineVersionArn")?;
-        let target = resolve(app, db, version, false)?;
-        if target.machine != base || target.version.is_none() || !used.insert(version) {
-            bail!(invalid(
-                "routes require distinct versions of the same machine"
+        let (machine, qualifier) = base_arn(app, version)?;
+        if machine != base || qualifier.is_none_or(|q| !q.bytes().all(|b| b.is_ascii_digit())) {
+            bail!(err(
+                "ResourceNotFound",
+                "Request references a resource that does not exist."
             ));
         }
-        sum += entry["weight"]
-            .as_u64()
-            .filter(|w| *w <= 100)
-            .ok_or_else(|| invalid("weight must be between 0 and 100"))?;
+        resolve(app, db, version, false).map_err(|error| {
+            if error
+                .downcast_ref::<crate::api::ApiError>()
+                .is_some_and(|error| error.0 == "StateMachineDoesNotExist")
+            {
+                err(
+                    "ResourceNotFound",
+                    "Request references a resource that does not exist.",
+                )
+            } else {
+                error
+            }
+        })?;
+        if !used.insert(version) {
+            bail!(validation_reason(
+                "Routing configuration must contain distinct state machine versions.",
+                "INVALID_ROUTING_CONFIGURATION"
+            ));
+        }
+        let weight = entry["weight"]
+            .as_i64()
+            .ok_or_else(|| invalid("expected integer weight"))?;
+        if !(0..=100).contains(&weight) {
+            let bound = if weight < 0 {
+                "greater than or equal to 0"
+            } else {
+                "less than or equal to 100"
+            };
+            bail!(invalid(&format!(
+                "1 validation error detected: Value '{weight}' at 'routingConfiguration.{}.member.weight' failed to satisfy constraint: Member must have value {bound}",
+                weights.len() + 1
+            )));
+        }
+        weights.push(weight);
     }
-    if sum != 100 {
-        bail!(invalid("weights must sum to 100"));
+    if weights.iter().sum::<i64>() != 100 {
+        bail!(validation_reason(
+            format!("Sum of routing configuration weights must equal 100. Received: {weights:?}"),
+            "INVALID_ROUTING_CONFIGURATION"
+        ));
     }
     Ok(p["routingConfiguration"].to_string())
 }
 
 fn alias_arn<'a>(app: &Config, p: &'a Value) -> Result<&'a str> {
-    let a = string(p, "stateMachineAliasArn")?;
+    let a = length(p, "stateMachineAliasArn", 1, 256)?;
     let (_, q) = base_arn(app, a)?;
     if q.is_none_or(|n| n.bytes().all(|b| b.is_ascii_digit())) {
         bail!(err("InvalidArn", "expected an alias ARN"));
@@ -310,25 +426,25 @@ pub(crate) fn list_page(
     row: impl Fn(&rusqlite::Row<'_>) -> rusqlite::Result<(String, Value)>,
 ) -> Result<Value> {
     let (output, sql) = query;
-    let limit = p
-        .get("maxResults")
-        .map_or(Some(0), Value::as_u64)
-        .filter(|n| *n <= 1000)
-        .ok_or_else(|| invalid("maxResults must be between 0 and 1000"))?;
-    let limit = if limit == 0 { 100 } else { limit } as i64;
+    let limit = pagination_limit(p, 1000, 100)? as i64;
     let mut params = p.clone();
     params.as_object_mut().unwrap().remove("nextToken");
+    params.sort_all_objects();
     let mac = |data: &str| {
         let mut mac = Hmac::<Sha256>::new_from_slice(app.secret_key.as_bytes()).unwrap();
         mac.update(format!("list/{op}/{params}/{data}").as_bytes());
         mac
     };
-    let bad = || err("InvalidToken", "invalid or expired pagination token");
-    let (after, expires) = if let Some(token) = p.get("nextToken") {
-        let (head, sig) = token
-            .as_str()
-            .and_then(|s| s.split_once('.'))
-            .ok_or_else(bad)?;
+    let bad = || err("InvalidToken", "Invalid Token: 'Invalid token'");
+    let (after, expires) = if p.get("nextToken").is_some() {
+        let token = decode_cursor(length(
+            p,
+            "nextToken",
+            1,
+            if op == "ListExecutions" { 3096 } else { 1024 },
+        )?)
+        .ok_or_else(bad)?;
+        let (head, sig) = token.split_once('.').ok_or_else(bad)?;
         mac(head)
             .verify_slice(&hex::decode(sig).map_err(|_| bad())?)
             .map_err(|_| bad())?;
@@ -364,10 +480,7 @@ pub(crate) fn list_page(
     let mut response = json!({(output):result});
     if more {
         let head = format!("{expires}:{}", hex::encode(last));
-        response["nextToken"] = json!(format!(
-            "{head}.{}",
-            hex::encode(mac(&head).finalize().into_bytes())
-        ));
+        response["nextToken"] = json!(encode_cursor(&head, mac(&head)));
     }
     Ok(response)
 }
@@ -384,13 +497,28 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
             if !matches!(kind, "STANDARD" | "EXPRESS") {
                 bail!(invalid("invalid state machine type"));
             }
+            let severity = p
+                .get("severity")
+                .map(|_| string(p, "severity"))
+                .transpose()?
+                .unwrap_or("ERROR");
+            if !matches!(severity, "ERROR" | "WARNING") {
+                bail!(invalid(&format!(
+                    "1 validation error detected: Value '{severity}' at 'severity' failed to satisfy constraint: Member must satisfy enum value set: [ERROR, WARNING]"
+                )));
+            }
+            let limit = pagination_limit(p, 100, 100)? as usize;
             let raw = string(p, "definition")?;
-            Ok(match definition_for(raw, kind) {
-                Ok(()) => json!({"result":"OK","diagnostics":[],"truncated":false}),
-                Err(e) => {
-                    json!({"result":"FAIL","diagnostics":[{"severity":"ERROR","code":"INVALID_ASL","message":e.to_string()}],"truncated":false})
-                }
-            })
+            if raw.len() > 1_048_576 {
+                bail!(invalid("definition exceeds 1 MiB"));
+            }
+            let mut diagnostics = crate::diagnostics::diagnose(raw, severity == "WARNING");
+            let success = !diagnostics.iter().any(|diag| diag.is_error());
+            let truncated = diagnostics.len() > limit;
+            diagnostics.truncate(limit);
+            Ok(
+                json!({"result":if success { "OK" } else { "FAIL" }, "diagnostics":diagnostics, "truncated":truncated}),
+            )
         }
         "UpdateStateMachine" => {
             fields(
@@ -401,15 +529,28 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                     "roleArn",
                     "publish",
                     "versionDescription",
+                    "loggingConfiguration",
+                    "tracingConfiguration",
+                    "encryptionConfiguration",
                 ],
             )?;
+            crate::metadata::options(p)?;
             let a = arn(app, p, "stateMachineArn", "stateMachine")?;
             let target = resolve(app, db, a, false)?;
             role(app, p)?;
-            if p.get("definition").is_none() && p.get("roleArn").is_none() {
+            if [
+                "definition",
+                "roleArn",
+                "loggingConfiguration",
+                "tracingConfiguration",
+                "encryptionConfiguration",
+            ]
+            .iter()
+            .all(|key| p.get(*key).is_none())
+            {
                 bail!(err(
                     "MissingRequiredParameter",
-                    "definition or roleArn is required"
+                    "Either the definition, the role ARN, the LoggingConfiguration, or the TracingConfiguration must be specified"
                 ));
             }
             let raw = p
@@ -442,6 +583,7 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 .is_some()
             {
                 db.execute("INSERT INTO machine_heads(machine,revision,deleted) VALUES(?,'',1) ON CONFLICT(machine) DO UPDATE SET deleted=1",[a])?;
+                crate::tags::delete(db, a)?;
                 db.execute("DELETE FROM machine_aliases WHERE machine=?", [a])?;
                 db.execute("DELETE FROM machine_versions WHERE machine=?", [a])?;
             }
@@ -450,8 +592,7 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
         "DescribeStateMachineForExecution" => {
             fields(p, &["executionArn", "includedData"])?;
             let a = arn(app, p, "executionArn", "execution")?;
-            let run = Run::load(db, a)?
-                .ok_or_else(|| err("ExecutionDoesNotExist", "execution does not exist"))?;
+            let run = Run::load(db, a)?.ok_or_else(|| missing_execution(a))?;
             let original: i64 = db.query_row(
                 "SELECT created FROM machines WHERE arn=?",
                 [&run.machine],
@@ -536,7 +677,7 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 if crate::express::machine_type(db, base)? == "EXPRESS" {
                     bail!(err(
                         "StateMachineTypeNotSupported",
-                        "ListExecutions requires STANDARD"
+                        "This operation is not supported by this type of state machine"
                     ));
                 }
                 let scope = match qualifier {
@@ -549,9 +690,16 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
             let status = optional_text(p, "statusFilter", 32)?.unwrap_or("");
             if !matches!(
                 status,
-                "" | "RUNNING" | "SUCCEEDED" | "FAILED" | "TIMED_OUT" | "ABORTED"
+                "" | "RUNNING"
+                    | "SUCCEEDED"
+                    | "FAILED"
+                    | "TIMED_OUT"
+                    | "ABORTED"
+                    | "PENDING_REDRIVE"
             ) {
-                bail!(invalid("invalid statusFilter"));
+                bail!(invalid(&format!(
+                    "1 validation error detected: Value '{status}' at 'statusFilter' failed to satisfy constraint: Member must satisfy enum value set: [SUCCEEDED, TIMED_OUT, PENDING_REDRIVE, ABORTED, RUNNING, FAILED]"
+                )));
             }
             let redrive = optional_text(p, "redriveFilter", 32)?.unwrap_or("");
             if !redrive.is_empty()
@@ -570,9 +718,9 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 SELECT cursor,snapshot FROM filtered WHERE cursor>? ORDER BY cursor LIMIT ?"), &[&map,&map,&map,&base,&scope,&scope,&requested,&status,&status,&redrive,&redrive], |r| {
                     let raw:String=r.get(1)?;
                     let v:Value=serde_json::from_str(&raw).map_err(|e|rusqlite::Error::FromSqlConversionFailure(1,rusqlite::types::Type::Text,Box::new(e)))?;
-                    let mut out=json!({"executionArn":v["arn"],"stateMachineArn":v["machine"],"name":v["name"],"status":v["status"],"startDate":seconds(v["start"].as_i64().unwrap())});
+                    let mut out=json!({"executionArn":v["arn"],"stateMachineArn":v["machine"],"name":v["name"],"status":v["status"],"startDate":seconds(v["start"].as_i64().unwrap()),"redriveCount":v["redrive_count"].as_u64().unwrap_or(0)});
                     for (from,to) in [("stop","stopDate"),("redrive_date","redriveDate")] { if let Some(t)=v[from].as_i64() {out[to]=json!(seconds(t));} }
-                    for (from,to) in [("version","stateMachineVersionArn"),("alias","stateMachineAliasArn"),("redrive_count","redriveCount"),("map_run","mapRunArn")] {if let Some(x)=v.get(from) {out[to]=x.clone();}}
+                    for (from,to) in [("version","stateMachineVersionArn"),("alias","stateMachineAliasArn"),("map_run","mapRunArn")] {if let Some(x)=v.get(from) {out[to]=x.clone();}}
                     Ok((r.get(0)?,out))
                 })
         }
@@ -585,7 +733,10 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
             {
                 bail!(err(
                     "ConflictException",
-                    "revisionId is not the current revision"
+                    format!(
+                        "Failed to publish the State Machine version for revision {expected}. The current State Machine revision is {}.",
+                        target.revision.as_deref().unwrap_or("")
+                    )
                 ));
             }
             let revision = match target.revision {
@@ -619,7 +770,7 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
         }
         "DeleteStateMachineVersion" => {
             fields(p, &["stateMachineVersionArn"])?;
-            let a = string(p, "stateMachineVersionArn")?;
+            let a = length(p, "stateMachineVersionArn", 1, 2000)?;
             let (base, q) = base_arn(app, a)?;
             let version = q
                 .and_then(|x| x.parse::<i64>().ok())
@@ -660,7 +811,7 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 {
                     bail!(err(
                         "ConflictException",
-                        "alias already exists with different settings"
+                        "Failed to create alias because an alias with the same name and a different routing configuration already exists."
                     ));
                 }
                 return Ok(json!({"stateMachineAliasArn":a,"creationDate":row["creationDate"]}));

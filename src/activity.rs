@@ -2,7 +2,7 @@ use crate::{
     App, Config,
     api::{arn, err, fields, invalid, string},
     catalog::list_page,
-    store::{Callback, Run, new_id, now, seconds},
+    store::{Callback, Run, new_task_token, now, retire_task_token, seconds},
 };
 use anyhow::{Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -25,8 +25,11 @@ pub fn exists(db: &Connection, activity: &str) -> Result<bool> {
     )?)
 }
 
-fn missing() -> anyhow::Error {
-    err("ActivityDoesNotExist", "Activity does not exist")
+pub fn missing(activity: &str) -> anyhow::Error {
+    err(
+        "ActivityDoesNotExist",
+        format!("Activity Does Not Exist: '{activity}'"),
+    )
 }
 
 pub fn schedule(
@@ -89,7 +92,7 @@ pub async fn poll(app: &App, p: Value) -> Result<Value> {
         let pending = {
             let db = app.db.lock().unwrap();
             if !exists(&db, a)? {
-                bail!(missing());
+                bail!(missing(a));
             }
             db.query_row(
                 "SELECT EXISTS(SELECT 1 FROM activity_tasks JOIN runs ON arn=execution
@@ -119,7 +122,7 @@ pub async fn poll(app: &App, p: Value) -> Result<Value> {
 fn claim(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
     let (a, worker) = poll_params(cfg, p)?;
     if !exists(db, a)? {
-        bail!(missing());
+        bail!(missing(a));
     }
     let task=db.query_row(
         "SELECT execution,input,timeout,heartbeat FROM activity_tasks JOIN runs ON arn=execution
@@ -130,7 +133,7 @@ fn claim(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
         return Ok(json!({}));
     };
     let mut r = Run::load(db, &execution)?.unwrap();
-    let id = new_id().to_string();
+    let id = new_task_token();
     let time = now();
     let lease = Callback {
         deadline: r
@@ -166,7 +169,8 @@ fn claim(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
 pub fn apply(cfg: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value> {
     match op {
         "CreateActivity" => {
-            fields(p, &["name"])?;
+            fields(p, &["name", "tags", "encryptionConfiguration"])?;
+            crate::metadata::encryption(p)?;
             let name = string(p, "name")?;
             if name.chars().count() > 80 {
                 bail!(invalid(&format!(
@@ -178,10 +182,12 @@ pub fn apply(cfg: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 "arn:aws:states:{}:{}:activity:{name}",
                 cfg.region, cfg.account_id
             );
+            let existed = exists(db, &activity)?;
             db.execute(
                 "INSERT INTO activities VALUES(?,?,?) ON CONFLICT(arn) DO NOTHING",
                 params![activity, name, now()],
             )?;
+            crate::tags::create(db, &activity, p.get("tags"), existed)?;
             let created: i64 = db.query_row(
                 "SELECT created FROM activities WHERE arn=?",
                 [&activity],
@@ -194,15 +200,21 @@ pub fn apply(cfg: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
             let a = arn(cfg, p, "activityArn", "activity")?;
             db.query_row("SELECT name,created FROM activities WHERE arn=?",[a],|r|Ok(json!({
                 "activityArn":a,"name":r.get::<_,String>(0)?,"creationDate":seconds(r.get(1)?),"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}
-            }))).optional()?.ok_or_else(missing)
+            }))).optional()?.ok_or_else(|| missing(a))
         }
         "DeleteActivity" => {
             fields(p, &["activityArn"])?;
             let a = arn(cfg, p, "activityArn", "activity")?;
             db.execute("DELETE FROM activities WHERE arn=?", [a])?;
+            crate::tags::delete(db, a)?;
             db.execute("UPDATE runs SET due=?2,snapshot=json_set(snapshot,'$.due',?2) WHERE phase='activity'
                 AND arn IN (SELECT execution FROM activity_tasks WHERE activity=?1)",params![a,now()])?;
-            db.execute("DELETE FROM task_tokens WHERE execution IN (SELECT execution FROM activity_tasks WHERE activity=?)",[a])?;
+            let leases = db.prepare("SELECT execution FROM activity_tasks JOIN task_tokens USING(execution) WHERE activity=?")?
+                .query_map([a], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for execution in leases {
+                retire_task_token(db, &execution, Some(a), true)?;
+            }
             db.execute(
                 "UPDATE activity_tasks SET activity='' WHERE activity=?",
                 [a],

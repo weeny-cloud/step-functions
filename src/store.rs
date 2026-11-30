@@ -22,6 +22,37 @@ pub fn with_command<T>(timestamp: i64, seed: Uuid, apply: impl FnOnce() -> T) ->
     apply()
 }
 
+pub fn new_task_token() -> String {
+    format!("{}{}", new_id().simple(), new_id().simple())
+}
+
+pub fn token_digest(token: &str) -> String {
+    hex::encode(Sha256::digest(token))
+}
+
+pub fn retire_task_token(
+    db: &Connection,
+    execution: &str,
+    activity: Option<&str>,
+    deleted: bool,
+) -> Result<()> {
+    let token = db
+        .query_row(
+            "SELECT token FROM task_tokens WHERE execution=?",
+            [execution],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()?;
+    if let Some(token) = token {
+        db.execute(
+            "INSERT INTO closed_task_tokens VALUES(?,?,?,?)",
+            params![token_digest(&token), execution, activity, deleted],
+        )?;
+        db.execute("DELETE FROM task_tokens WHERE execution=?", [execution])?;
+    }
+    Ok(())
+}
+
 pub fn now() -> i64 {
     COMMAND_CLOCK
         .get()
@@ -62,10 +93,13 @@ pub fn init(db: &Connection) -> Result<()> {
       CREATE TABLE IF NOT EXISTS map_runs(arn TEXT PRIMARY KEY,parent TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,frame TEXT NOT NULL,status TEXT NOT NULL,start INTEGER NOT NULL,stop INTEGER,settings TEXT NOT NULL,redrive_count INTEGER NOT NULL,redrive_date INTEGER);
       CREATE INDEX IF NOT EXISTS map_parent ON map_runs(parent,start);
       CREATE INDEX IF NOT EXISTS map_executions ON runs(json_extract(snapshot,'$.map_run'));
+      CREATE TABLE IF NOT EXISTS resource_tags(arn TEXT NOT NULL,key TEXT NOT NULL,value TEXT NOT NULL,PRIMARY KEY(arn,key));
       CREATE TABLE IF NOT EXISTS activities(arn TEXT PRIMARY KEY,name TEXT NOT NULL,created INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS activity_tasks(execution TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE,activity TEXT NOT NULL,input TEXT NOT NULL,timeout INTEGER,heartbeat INTEGER,queued INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS pending_activities ON activity_tasks(activity,queued,execution);
       CREATE TABLE IF NOT EXISTS task_tokens(token TEXT PRIMARY KEY, execution TEXT NOT NULL UNIQUE REFERENCES runs ON DELETE CASCADE);
+      CREATE TABLE IF NOT EXISTS closed_task_tokens(digest TEXT PRIMARY KEY,execution TEXT NOT NULL REFERENCES runs ON DELETE CASCADE,activity TEXT,deleted INTEGER NOT NULL);
+      CREATE INDEX IF NOT EXISTS closed_task_tokens_execution ON closed_task_tokens(execution);
       CREATE TABLE IF NOT EXISTS branches(child TEXT PRIMARY KEY REFERENCES runs ON DELETE CASCADE, parent TEXT NOT NULL REFERENCES runs ON DELETE CASCADE, idx INTEGER NOT NULL);
       CREATE INDEX IF NOT EXISTS branch_parent ON branches(parent,idx);
       CREATE TABLE IF NOT EXISTS redrive_tokens(execution TEXT REFERENCES runs ON DELETE CASCADE, token TEXT NOT NULL, time INTEGER NOT NULL, PRIMARY KEY(execution,token));")?;
@@ -113,6 +147,12 @@ pub struct Run {
     pub deadline_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ephemeral: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entered: Option<(i64, i64)>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub variables: serde_json::Map<String, Value>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Scope {
@@ -238,11 +278,18 @@ impl Run {
         Ok(raw.map(|v| serde_json::from_str(&v)).transpose()?)
     }
     pub fn clear_task(&mut self, db: &Connection) -> Result<()> {
+        if self.callback.take().is_some() {
+            let activity = db
+                .query_row(
+                    "SELECT activity FROM activity_tasks WHERE execution=?",
+                    [&self.arn],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?;
+            retire_task_token(db, &self.arn, activity.as_deref(), false)?;
+        }
         if matches!(self.phase.as_str(), "activity" | "callback") {
             db.execute("DELETE FROM activity_tasks WHERE execution=?", [&self.arn])?;
-        }
-        if self.callback.take().is_some() {
-            db.execute("DELETE FROM task_tokens WHERE execution=?", [&self.arn])?;
         }
         self.task_deadline = None;
         Ok(())

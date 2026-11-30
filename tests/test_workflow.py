@@ -273,7 +273,7 @@ class Workflow(unittest.TestCase):
         for bad in [
             {"Type": "Map", "End": True},
             {"Type": "Wait", "Next": "missing", "Seconds": 0},
-            {"Type": "Pass", "End": True, "Parameters": {"x.$": "States.UUID()"}},
+            {"Type": "Pass", "End": True, "Parameters": {"x.$": "States.NoSuchFunction()"}},
         ]:
             with self.assertRaises(ClientError) as ctx:
                 s.create({"bad": bad})
@@ -385,7 +385,7 @@ class Workflow(unittest.TestCase):
             ),
             data='"scalar"',
         )
-        self.assertEqual(s.finished(arn)["error"], "States.ResultPathMatchFailure")
+        self.assertEqual(s.finished(arn)["error"], "States.ReferencePathConflict")
 
     def test_durable_deadline_and_history_boundary(self):
         s = self.server

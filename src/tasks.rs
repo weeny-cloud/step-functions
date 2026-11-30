@@ -20,7 +20,10 @@ fn prepare<'a>(
     call: &Call,
 ) -> Result<(&'a Binding, &'static str, &'static str, Value)> {
     let mut p = call.parameters.clone();
-    if matches!(call.resource.as_str(), asl::SQS | asl::SQS_CALLBACK) {
+    if matches!(
+        call.resource.as_str(),
+        asl::SQS | asl::SQS_CALLBACK | asl::SQS_SDK
+    ) {
         let queue = asl::string(&p, "QueueUrl")?;
         let b = app
             .cfg
@@ -33,6 +36,10 @@ fn prepare<'a>(
         }
         Ok((b, "sqs", "AmazonSQS.SendMessage", p))
     } else {
+        ensure!(
+            matches!(call.resource.as_str(), asl::EVENTS | asl::EVENTS_SDK),
+            "Task resource has no operator-supported connector"
+        );
         let entries = p
             .get_mut("Entries")
             .and_then(Value::as_array_mut)
@@ -97,6 +104,7 @@ pub async fn send(app: &App, call: &Call) -> Outcome {
         }
     })?;
     let status = resp.status();
+    let headers = resp.headers().clone();
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|_| ambiguous())? {
         if buf.len() + chunk.len() > 1024 * 1024 {
@@ -117,7 +125,7 @@ pub async fn send(app: &App, call: &Call) -> Outcome {
             &format!("destination returned HTTP {status}"),
         ));
     }
-    let result: Value = serde_json::from_slice(&buf).map_err(|_| ambiguous())?;
+    let mut result: Value = serde_json::from_slice(&buf).map_err(|_| ambiguous())?;
     if service == "events" {
         match result["FailedEntryCount"].as_u64() {
             Some(0)
@@ -133,8 +141,35 @@ pub async fn send(app: &App, call: &Call) -> Outcome {
             }
             _ => return Err(ambiguous()),
         }
-    } else if !result["MessageId"].is_string() {
-        return Err(ambiguous());
+    } else {
+        if !result["MessageId"].is_string() {
+            return Err(ambiguous());
+        }
+        let mut all_headers = serde_json::Map::new();
+        let mut first_headers = serde_json::Map::new();
+        for name in headers.keys() {
+            if matches!(
+                name.as_str(),
+                "set-cookie" | "authorization" | "proxy-authorization" | "x-amz-security-token"
+            ) {
+                continue;
+            }
+            let values: Vec<_> = headers
+                .get_all(name)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect();
+            if let Some(first) = values.first() {
+                all_headers.insert(name.to_string(), json!(values));
+                first_headers.insert(name.to_string(), json!(first));
+            }
+        }
+        result["SdkHttpMetadata"] = json!({"HttpStatusCode":status.as_u16(),"HttpHeaders":first_headers,"AllHttpHeaders":all_headers});
+        let id = headers
+            .get("x-amzn-requestid")
+            .or_else(|| headers.get("x-amz-request-id"))
+            .and_then(|v| v.to_str().ok());
+        result["SdkResponseMetadata"] = id.map_or_else(|| json!({}), |id| json!({"RequestId":id}));
     }
     Ok(result)
 }

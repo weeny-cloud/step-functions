@@ -6,7 +6,7 @@ use anyhow::{Result, anyhow, ensure};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 
-fn processor(state: &Value) -> &Value {
+pub(crate) fn processor(state: &Value) -> &Value {
     state.get("ItemProcessor").unwrap_or(&state["Iterator"])
 }
 
@@ -23,13 +23,25 @@ pub fn scope<'a>(mut doc: &'a Value, branch: Option<&Branch>) -> &'a Value {
     doc
 }
 
-pub fn inputs(run: &Run, state: &Value, input: Value) -> Result<Vec<String>> {
-    let ctx = engine::context(run);
+pub fn inputs(db: &Connection, run: &Run, state: &Value, input: Value) -> Result<Vec<String>> {
+    let ctx = engine::context(db, run, true)?;
     let parts = if state["Type"] == "Parallel" {
-        let parameters = asl::parameters(state, &input, &ctx, "Parameters")?;
+        let parameters = if crate::query::jsonata(state) {
+            crate::query::Eval::new(&run.variables, ctx, &input, None, None)
+                .field(state, "Arguments")?
+                .unwrap_or(input)
+        } else {
+            asl::parameters(state, &input, &ctx, "Parameters")?
+        };
         vec![asl::encoded(&parameters)?; state["Branches"].as_array().unwrap().len()]
     } else {
-        let items = asl::select(&input, state.get("ItemsPath"))?;
+        let items = if crate::query::jsonata(state) {
+            crate::query::Eval::new(&run.variables, ctx.clone(), &input, None, None)
+                .field(state, "Items")?
+                .unwrap_or_else(|| input.clone())
+        } else {
+            engine::select_state(db, run, &input, state.get("ItemsPath"))?
+        };
         let items = items
             .as_array()
             .ok_or_else(|| anyhow!("ItemsPath must select an array"))?;
@@ -49,7 +61,13 @@ pub fn inputs(run: &Run, state: &Value, input: Value) -> Result<Vec<String>> {
                 let mut ctx = ctx.clone();
                 ctx["Map"] = json!({"Item":{"Value":item,"Index":index,"Source":"STATE_DATA"}});
                 let value = if state.get(select).is_some() {
-                    asl::parameters(state, &input, &ctx, select)?
+                    if crate::query::jsonata(state) {
+                        crate::query::Eval::new(&run.variables, ctx, &input, None, None)
+                            .field(state, select)?
+                            .unwrap()
+                    } else {
+                        asl::parameters(state, &input, &ctx, select)?
+                    }
                 } else {
                     item.clone()
                 };
@@ -176,6 +194,13 @@ pub fn start(
                 .map(|seconds| run.deadline().min(time + seconds * 1000))
                 .or(run.deadline_ms),
             ephemeral: run.ephemeral,
+            trace_header: run.trace_header.clone(),
+            entered: None,
+            variables: if map_run.is_some() {
+                Default::default()
+            } else {
+                run.variables.clone()
+            },
         };
         child.save(db)?;
         if child.phase == "ready" {
@@ -265,7 +290,10 @@ pub fn join(db: &Connection, run: &mut Run, state: &Value) -> Result<()> {
         let failed = Run::load(db, id)?.unwrap();
         cancel(db, &run.arn)?;
         let error = failed.error.as_deref().unwrap_or("States.BranchFailed");
-        if error == "States.Runtime" || error == "States.HistoryLimitExceeded" {
+        if matches!(
+            error,
+            "States.Runtime" | "States.ReferencePathConflict" | "States.HistoryLimitExceeded"
+        ) {
             return run.close(db, "FAILED", Some(error.to_owned()), failed.cause);
         }
         return engine::handle_failure(
@@ -305,25 +333,30 @@ pub fn join(db: &Connection, run: &mut Run, state: &Value) -> Result<()> {
             }
             outputs.push(serde_json::from_str(&raw)?);
         }
-        let selected = asl::parameters(
-            state,
-            &Value::Array(outputs),
-            &engine::context(run),
-            "ResultSelector",
-        )
-        .and_then(|v| asl::merge(serde_json::from_str(&run.data)?, v, state.get("ResultPath")))
-        .and_then(|v| asl::select(&v, state.get("OutputPath")));
+        let result = Value::Array(outputs);
+        let selected = if crate::query::jsonata(state) {
+            let input = serde_json::from_str(&run.data)?;
+            let eval = crate::query::Eval::new(
+                &run.variables,
+                engine::context(db, run, true)?,
+                &input,
+                Some(&result),
+                None,
+            );
+            crate::query::transition(&eval, run, state, None, result)
+        } else {
+            asl::parameters(
+                state,
+                &result,
+                &engine::context(db, run, true)?,
+                "ResultSelector",
+            )
+            .and_then(|v| asl::merge(serde_json::from_str(&run.data)?, v, state.get("ResultPath")))
+            .and_then(|v| engine::select_state(db, run, &v, state.get("OutputPath")))
+        };
         let data = match selected {
             Ok(data) => data,
             Err(e) => {
-                if e.is::<asl::PayloadLimit>() || e.is::<asl::ResultPathConflict>() {
-                    let code = if e.is::<asl::PayloadLimit>() {
-                        "States.DataLimitExceeded"
-                    } else {
-                        "States.ResultPathMatchFailure"
-                    };
-                    return engine::handle_failure(db, run, state, code.into(), e.to_string());
-                }
                 return engine::expression_error(db, run, state, e);
             }
         };

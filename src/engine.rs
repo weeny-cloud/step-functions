@@ -1,6 +1,6 @@
 use crate::{
-    App, asl, fanout,
-    store::{Callback, Run, io, new_id, now},
+    App, asl, fanout, query,
+    store::{Callback, Run, io, new_id, new_task_token, now},
     tasks::{self, Call, Outcome},
 };
 use anyhow::Result;
@@ -11,11 +11,60 @@ use std::{
     time::Duration,
 };
 
-pub(crate) fn context(r: &Run) -> Value {
-    json!({"Execution":{"Id":r.execution_id(),"Name":r.name},"StateMachine":{"Id":r.machine},"State":{"Name":r.state,"RetryCount":r.retries.iter().sum::<u64>()}})
+pub(crate) fn context(db: &Connection, r: &Run, retriable: bool) -> Result<Value> {
+    let root = if r.execution_id() == r.arn {
+        None
+    } else {
+        Run::load(db, r.execution_id())?
+    };
+    let original = root.as_ref().unwrap_or(r);
+    let iso = |time| {
+        chrono::DateTime::from_timestamp_millis(time)
+            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
+    };
+    let mut ctx = json!({
+        "Execution":{"Id":r.execution_id(),"Name":original.name,"Input":serde_json::from_str::<Value>(&original.input)?,
+            "StartTime":iso(original.start)},
+        "StateMachine":{"Id":r.machine,"Name":r.machine.rsplit(':').next()},
+        "State":{"Name":r.state,"EnteredTime":iso(r.entered.map_or(r.start, |(_, t)| t))}});
+    if retriable || !r.retries.is_empty() {
+        ctx["State"]["RetryCount"] = json!(r.retries.iter().sum::<u64>());
+    }
+    if original.redrive_count > 0 {
+        ctx["Execution"]["RedriveCount"] = json!(original.redrive_count);
+        ctx["Execution"]["RedriveTime"] = json!(original.redrive_date.and_then(iso));
+    }
+    Ok(ctx)
 }
+
+pub(crate) fn select_state(
+    db: &Connection,
+    r: &Run,
+    input: &Value,
+    path: Option<&Value>,
+) -> Result<Value> {
+    if let Some(path) = path
+        .and_then(Value::as_str)
+        .filter(|path| path.starts_with("$$"))
+    {
+        asl::dynamic_path(input, &context(db, r, false)?, path)
+    } else {
+        asl::select(input, path)
+    }
+}
+
+fn runtime_cause(r: &Run, message: impl std::fmt::Display) -> String {
+    let id = r.entered.map_or(r.last, |(id, _)| id);
+    format!(
+        "An error occurred while executing the state '{}' (entered at the event id #{id}). {message}",
+        r.state
+    )
+}
+
 fn definition(db: &Connection, r: &Run) -> Result<Value> {
-    Ok(serde_json::from_str(&r.definition(db)?)?)
+    let mut document = serde_json::from_str(&r.definition(db)?)?;
+    query::inherit(&mut document, false);
+    Ok(document)
 }
 pub(crate) fn exit_state(
     db: &Connection,
@@ -48,7 +97,12 @@ pub(crate) fn exit_state(
     }
 }
 fn fail(db: &Connection, r: &mut Run, code: &str, cause: &str) -> Result<()> {
-    r.close(db, "FAILED", Some(code.into()), Some(cause.into()))
+    r.close(
+        db,
+        "FAILED",
+        Some(code.into()),
+        (!cause.is_empty()).then(|| cause.into()),
+    )
 }
 pub(crate) fn expression_error(
     db: &Connection,
@@ -56,17 +110,28 @@ pub(crate) fn expression_error(
     s: &Value,
     e: anyhow::Error,
 ) -> Result<()> {
+    let mut cause = e.to_string();
     let code = if e.is::<asl::PayloadLimit>() {
         "States.DataLimitExceeded"
+    } else if let Some(e) = e.downcast_ref::<query::QueryError>() {
+        cause = runtime_cause(r, e);
+        let location = if e.location.chars().count() <= 256 {
+            e.location.as_str()
+        } else {
+            e.location.split(['/', '[']).next().unwrap_or(&e.location)
+        };
+        r.event(db, "EvaluationFailed", "evaluationFailedEventDetails",
+            json!({"state":r.state,"location":location,"error":"States.QueryEvaluationError","cause":cause}))?;
+        "States.QueryEvaluationError"
     } else if e.is::<asl::ResultPathConflict>() {
-        "States.ResultPathMatchFailure"
+        return fail(db, r, "States.ReferencePathConflict", &cause);
     } else {
-        return fail(db, r, "States.Runtime", &e.to_string());
+        return fail(db, r, "States.Runtime", &runtime_cause(r, e));
     };
-    if s["Type"] == "Task" {
-        handle_failure(db, r, s, code.into(), e.to_string())
+    if matches!(s["Type"].as_str(), Some("Task" | "Parallel" | "Map")) {
+        handle_failure(db, r, s, code.into(), cause)
     } else {
-        fail(db, r, code, &e.to_string())
+        fail(db, r, code, &cause)
     }
 }
 pub(crate) fn matches(rule: &Value, code: &str) -> bool {
@@ -154,13 +219,21 @@ pub(crate) fn handle_failure(
         .as_array()
         .and_then(|a| a.iter().find(|h| matches(h, &code)))
     {
-        match asl::merge(
-            serde_json::from_str(&r.data)?,
-            json!({"Error":code,"Cause":cause}),
-            h.get("ResultPath"),
-        )
-        .and_then(|v| asl::encoded(&v))
-        {
+        let raw: Value = serde_json::from_str(&r.data)?;
+        let details = json!({"Error":code,"Cause":cause});
+        let rescued = if query::jsonata(s) {
+            let eval = query::Eval::new(
+                &r.variables,
+                context(db, r, true)?,
+                &raw,
+                None,
+                Some(&details),
+            );
+            query::transition(&eval, r, h, None, details)
+        } else {
+            asl::merge(raw, details, h.get("ResultPath"))
+        };
+        match rescued.and_then(|v| asl::encoded(&v)) {
             Ok(v) => {
                 fanout::discard(db, r)?;
                 r.data = v;
@@ -174,18 +247,21 @@ pub(crate) fn handle_failure(
                 return fail(db, r, "States.DataLimitExceeded", &e.to_string());
             }
             Err(e) if e.is::<asl::ResultPathConflict>() => {
-                return fail(db, r, "States.ResultPathMatchFailure", &e.to_string());
+                return fail(db, r, "States.ReferencePathConflict", &e.to_string());
             }
-            Err(e) => return fail(db, r, "States.Runtime", &e.to_string()),
+            Err(e) if e.is::<query::QueryError>() => {
+                return fail(db, r, "States.QueryEvaluationError", &runtime_cause(r, e));
+            }
+            Err(e) => return fail(db, r, "States.Runtime", &runtime_cause(r, e)),
         }
     }
     fail(db, r, &code, &cause)
 }
 fn resource_names(s: &Value) -> (&'static str, &'static str) {
-    if matches!(s["Resource"].as_str(), Some(asl::SQS | asl::SQS_CALLBACK)) {
-        ("sqs", "sendMessage")
-    } else {
-        ("events", "putEvents")
+    match s["Resource"].as_str() {
+        Some(asl::SQS_CALLBACK) => ("sqs", "sendMessage.waitForTaskToken"),
+        Some(asl::SQS | asl::SQS_SDK) => ("sqs", "sendMessage"),
+        _ => ("events", "putEvents"),
     }
 }
 fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<Call>> {
@@ -197,13 +273,19 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
         return fail(db, r, "States.Runtime", "activity is unavailable").map(|_| None);
     }
     if r.phase == "callback" {
-        let error = if r.callback.as_ref().is_some_and(|c| now() < c.deadline) {
-            "States.HeartbeatTimeout"
+        let activity = s["Resource"]
+            .as_str()
+            .is_some_and(crate::activity::resource);
+        let heartbeat = r.callback.as_ref().is_some_and(|c| now() < c.deadline);
+        let (error, cause) = if activity {
+            ("States.Timeout", "")
+        } else if heartbeat {
+            ("States.HeartbeatTimeout", "callback expired")
         } else {
-            "States.Timeout"
+            ("States.Timeout", "callback expired")
         };
         r.clear_task(db)?;
-        handle_failure(db, r, s, error.into(), "callback expired".into())?;
+        handle_failure(db, r, s, error.into(), cause.into())?;
         return Ok(None);
     }
     if r.phase == "uncertain" {
@@ -226,8 +308,9 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
             "stateEnteredEventDetails",
             detail,
         )?;
+        r.entered = Some((r.last, now()));
     }
-    let raw: Value = serde_json::from_str(&r.data)?;
+    let mut raw: Value = serde_json::from_str(&r.data)?;
     // Map expression errors to terminal ASL failures, keeping database errors outside this boundary.
     macro_rules! evaluate {
         ($x:expr) => {
@@ -240,37 +323,76 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
             }
         };
     }
-    let input = evaluate!(asl::select(&raw, s.get("InputPath")));
+    let jsonata = query::jsonata(s);
+    let input = evaluate!(select_state(db, r, &raw, s.get("InputPath")));
+    let mut rule = None;
     let mut next = s["Next"].as_str();
     let output = match ty {
         "Task" => {
             let resource = asl::string(s, "Resource")?;
             let callback = resource == asl::SQS_CALLBACK;
             let activity = crate::activity::resource(resource);
-            let timeout = evaluate!(task_millis(
-                s,
-                &input,
-                "TimeoutSeconds",
-                "TimeoutSecondsPath"
-            ));
-            let heartbeat = evaluate!(task_millis(
-                s,
-                &input,
-                "HeartbeatSeconds",
-                "HeartbeatSecondsPath"
-            ));
+            let token = callback.then(new_task_token);
+            let mut ctx = if jsonata || s.get("Parameters").is_some() {
+                context(db, r, true)?
+            } else {
+                Value::Null
+            };
+            if let Some(token) = &token
+                && !ctx.is_null()
+            {
+                ctx["Task"] = json!({"Token":token});
+            }
+            let (timeout, heartbeat, p) = if jsonata {
+                let eval = query::Eval::new(&r.variables, ctx, &input, None, None);
+                let timing = |key| -> Result<Option<i64>> {
+                    eval.field(s, key)?
+                        .map(|v| {
+                            v.as_i64()
+                                .filter(|n| (1..=99_999_999).contains(n))
+                                .map(|n| n * 1000)
+                                .ok_or_else(|| query::error(key, "expected a positive integer"))
+                        })
+                        .transpose()
+                };
+                let timeout = evaluate!(timing("TimeoutSeconds"));
+                let heartbeat = evaluate!(timing("HeartbeatSeconds"));
+                let p = evaluate!(eval.field(s, "Arguments")).unwrap_or_else(|| input.clone());
+                if !p.is_object() && !activity {
+                    return expression_error(
+                        db,
+                        r,
+                        s,
+                        query::error("Arguments", "expected an object"),
+                    )
+                    .map(|_| None);
+                }
+                (timeout, heartbeat, p)
+            } else {
+                let timeout = evaluate!(task_millis(
+                    s,
+                    &input,
+                    "TimeoutSeconds",
+                    "TimeoutSecondsPath"
+                ));
+                let heartbeat = evaluate!(task_millis(
+                    s,
+                    &input,
+                    "HeartbeatSeconds",
+                    "HeartbeatSecondsPath"
+                ));
+                (
+                    timeout,
+                    heartbeat,
+                    evaluate!(asl::parameters(s, &input, &ctx, "Parameters")),
+                )
+            };
             if heartbeat.is_some()
-                && (!(callback || activity) || heartbeat >= Some(timeout.unwrap_or(31_536_000_000)))
+                && (!(callback || activity) || heartbeat >= Some(timeout.unwrap_or(99_999_999_000)))
             {
                 return expression_error(db, r, s, anyhow::anyhow!("invalid heartbeat deadline"))
                     .map(|_| None);
             }
-            let token = callback.then(|| new_id().to_string());
-            let mut ctx = context(r);
-            if let Some(token) = &token {
-                ctx["Task"] = json!({"Token":token});
-            }
-            let p = evaluate!(asl::parameters(s, &input, &ctx, "Parameters"));
             let encoded = evaluate!(asl::encoded(&p));
             if activity {
                 if crate::activity::exists(db, resource)? {
@@ -319,39 +441,121 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
             if r.phase == "join" {
                 fanout::join(db, r, s)?;
             } else {
+                let overrides = if jsonata && s.get("MaxConcurrency").is_some() {
+                    let eval =
+                        query::Eval::new(&r.variables, context(db, r, true)?, &input, None, None);
+                    let mut configured = s.clone();
+                    configured["MaxConcurrency"] =
+                        evaluate!(eval.field(s, "MaxConcurrency")).unwrap();
+                    let max = if crate::map_run::distributed(s) {
+                        10_000
+                    } else {
+                        40
+                    };
+                    if !configured["MaxConcurrency"]
+                        .as_u64()
+                        .is_some_and(|n| n <= max)
+                    {
+                        return expression_error(
+                            db,
+                            r,
+                            s,
+                            query::error(
+                                "MaxConcurrency",
+                                format_args!("expected 0 through {max}"),
+                            ),
+                        )
+                        .map(|_| None);
+                    }
+                    Some(configured)
+                } else {
+                    None
+                };
+                let s = overrides.as_ref().unwrap_or(s);
                 let settings = if crate::map_run::distributed(s) {
                     Some(evaluate!(crate::map_run::settings(s, &input)))
                 } else {
                     None
                 };
-                let inputs = evaluate!(fanout::inputs(r, s, input));
+                let inputs = evaluate!(fanout::inputs(db, r, s, input));
                 fanout::start(db, r, s, inputs, settings)?;
             }
             return Ok(None);
         }
+        "Pass" if jsonata => input,
         "Pass" => {
             let result = match s.get("Result") {
                 Some(v) => v.clone(),
-                None => evaluate!(asl::parameters(s, &input, &context(r), "Parameters")),
+                None if s.get("Parameters").is_some() => evaluate!(asl::parameters(
+                    s,
+                    &input,
+                    &context(db, r, false)?,
+                    "Parameters"
+                )),
+                None => input,
             };
-            evaluate!(asl::merge(raw, result, s.get("ResultPath")))
+            evaluate!(asl::merge(
+                std::mem::take(&mut raw),
+                result,
+                s.get("ResultPath")
+            ))
         }
         "Wait" => {
             if r.phase != "waiting" {
-                r.due = evaluate!(asl::deadline(s, &input, now()));
+                r.due = if jsonata {
+                    let eval =
+                        query::Eval::new(&r.variables, context(db, r, false)?, &input, None, None);
+                    let key = if s.get("Timestamp").is_some() {
+                        "Timestamp"
+                    } else {
+                        "Seconds"
+                    };
+                    let duration = evaluate!(eval.field(s, key)).unwrap();
+                    let rendered = json!({(key):duration});
+                    evaluate!(
+                        asl::deadline(&rendered, &input, now())
+                            .map_err(|err| query::error(key, err))
+                    )
+                } else {
+                    evaluate!(asl::deadline(s, &input, now()))
+                };
                 r.phase = "waiting".into();
                 return Ok(None);
             }
             input
         }
         "Choice" => {
-            next = evaluate!(asl::choice(s, &input));
+            if jsonata {
+                let eval =
+                    query::Eval::new(&r.variables, context(db, r, false)?, &input, None, None);
+                for (index, choice) in s["Choices"].as_array().unwrap().iter().enumerate() {
+                    let field = format!("Choices[{index}]/Condition");
+                    let condition = evaluate!(eval.field_at(choice, "Condition", &field)).unwrap();
+                    let matched = evaluate!(
+                        condition
+                            .as_bool()
+                            .ok_or_else(|| query::error(&field, "expected a boolean"))
+                    );
+                    if matched {
+                        rule = Some(choice);
+                        break;
+                    }
+                }
+                next = rule
+                    .and_then(|choice| choice["Next"].as_str())
+                    .or(s["Default"].as_str());
+            } else {
+                next = evaluate!(asl::choice(s, &input, &context(db, r, false)?));
+            }
             if next.is_none() {
                 fail(
                     db,
                     r,
-                    "States.NoChoiceMatched",
-                    "no rule matched and no Default",
+                    "States.Runtime",
+                    &runtime_cause(
+                        r,
+                        "The Choice state's conditions did not match any of the input, and no Default was specified.",
+                    ),
                 )?;
                 return Ok(None);
             }
@@ -359,17 +563,36 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
         }
         "Succeed" => input,
         "Fail" => {
-            r.close(
-                db,
-                "FAILED",
-                s["Error"].as_str().map(String::from),
-                s["Cause"].as_str().map(String::from),
-            )?;
+            let ctx = context(db, r, false)?;
+            let (error, cause) = if jsonata {
+                let eval = query::Eval::new(&r.variables, ctx, &raw, None, None);
+                let field = |key| -> Result<Option<String>> {
+                    eval.field(s, key)?
+                        .map(|v| {
+                            v.as_str()
+                                .map(str::to_owned)
+                                .ok_or_else(|| query::error(key, "expected a string"))
+                        })
+                        .transpose()
+                };
+                (evaluate!(field("Error")), evaluate!(field("Cause")))
+            } else {
+                (
+                    evaluate!(asl::fail_value(s, &raw, &ctx, "Error", "ErrorPath")),
+                    evaluate!(asl::fail_value(s, &raw, &ctx, "Cause", "CausePath")),
+                )
+            };
+            r.close(db, "FAILED", error, cause)?;
             return Ok(None);
         }
         _ => unreachable!(),
     };
-    let data = evaluate!(asl::select(&output, s.get("OutputPath")));
+    let data = if jsonata {
+        let eval = query::Eval::new(&r.variables, context(db, r, false)?, &raw, None, None);
+        evaluate!(query::transition(&eval, r, s, rule, output))
+    } else {
+        evaluate!(select_state(db, r, &output, s.get("OutputPath")))
+    };
     exit_state(db, r, s, data, next)?;
     Ok(None)
 }
@@ -419,8 +642,22 @@ fn complete(db: &Connection, call: &Call, outcome: Outcome) -> Result<()> {
                     .as_ref()
                     .is_err_and(|(e, _)| e == "Weeny.AmbiguousTask"))
         {
+            let due = callback.due();
+            if let Ok(output) = &outcome {
+                let encoded = output.to_string();
+                let mut detail = io("output", &encoded);
+                detail["resourceType"] = json!("sqs");
+                detail["resource"] = json!("sendMessage.waitForTaskToken");
+                if let Err(e) = r.event(db, "TaskSubmitted", "taskSubmittedEventDetails", detail) {
+                    if !e.is::<crate::store::HistoryLimit>() {
+                        return Err(e);
+                    }
+                    fail_history(db, &mut r, &e.to_string())?;
+                    return r.save(db);
+                }
+            }
             r.phase = "callback".into();
-            r.due = callback.due();
+            r.due = due;
             return r.save(db);
         }
         let timed_out = r.task_deadline.is_some_and(|due| now() >= due);
@@ -467,10 +704,9 @@ fn task_millis(s: &Value, input: &Value, fixed: &str, path: &str) -> Result<Opti
             None => return Ok(None),
         },
     };
-    v.as_i64()
-        .filter(|n| (1..=31_536_000).contains(n))
-        .map(|n| Some(n * 1000))
-        .ok_or_else(|| anyhow::anyhow!("{fixed} must resolve to a positive integer"))
+    let min = if s.get(path).is_some() { 0 } else { 1 };
+    v.as_i64().filter(|n| (min..=99_999_999).contains(n)).map(|n| Some(n * 1000))
+       .ok_or_else(|| anyhow::anyhow!("The value referenced by {path} must be an integer between {min} and 99999999 but was {v}"))
 }
 
 const RUNNABLE: &str =
@@ -539,9 +775,23 @@ fn apply_outcome(db: &Connection, r: &mut Run, outcome: Outcome) -> Result<()> {
             } else {
                 r.event(db, "TaskSucceeded", "taskSucceededEventDetails", detail)?;
             }
-            let data = asl::parameters(s, &v, &context(r), "ResultSelector")
-                .and_then(|v| asl::merge(serde_json::from_str(&r.data)?, v, s.get("ResultPath")))
-                .and_then(|v| asl::select(&v, s.get("OutputPath")));
+            let data = if query::jsonata(s) {
+                let raw: Value = serde_json::from_str(&r.data)?;
+                let eval =
+                    query::Eval::new(&r.variables, context(db, r, true)?, &raw, Some(&v), None);
+                query::transition(&eval, r, s, None, v)
+            } else {
+                let context = if s.get("ResultSelector").is_some() {
+                    context(db, r, true)?
+                } else {
+                    Value::Null
+                };
+                asl::parameters(s, &v, &context, "ResultSelector")
+                    .and_then(|v| {
+                        asl::merge(serde_json::from_str(&r.data)?, v, s.get("ResultPath"))
+                    })
+                    .and_then(|v| select_state(db, r, &v, s.get("OutputPath")))
+            };
             match data {
                 Ok(data) => exit_state(db, r, s, data, s["Next"].as_str())?,
                 Err(e) => expression_error(db, r, s, e)?,

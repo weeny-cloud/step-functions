@@ -85,7 +85,12 @@ impl<'de> Visitor<'de> for Tables<'_> {
             if !present {
                 if !matches!(
                     *table,
-                    "activities" | "activity_tasks" | "map_runs" | "express_machines"
+                    "activities"
+                        | "activity_tasks"
+                        | "map_runs"
+                        | "express_machines"
+                        | "closed_task_tokens"
+                        | "resource_tags"
                 ) {
                     return Err(de::Error::missing_field(table));
                 }

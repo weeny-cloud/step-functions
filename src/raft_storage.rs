@@ -378,6 +378,7 @@ const SNAPSHOT_TABLES: &[(&str, &str)] = &[
     ("runs", "arn,phase,due,snapshot"),
     ("history", "arn,id,event"),
     ("task_tokens", "token,execution"),
+    ("closed_task_tokens", "digest,execution,activity,deleted"),
     ("redrive_tokens", "execution,token,time"),
     ("branches", "child,parent,idx"),
     ("dispatch_epoch", "id,term"),
@@ -387,6 +388,7 @@ const SNAPSHOT_TABLES: &[(&str, &str)] = &[
     ),
     ("express_machines", "machine"),
     ("activities", "arn,name,created"),
+    ("resource_tags", "arn,key,value"),
     (
         "activity_tasks",
         "execution,activity,input,timeout,heartbeat,queued",

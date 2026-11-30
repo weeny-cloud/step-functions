@@ -1,9 +1,36 @@
 //! Deliberately bounded JSONPath dialect. The validator and interpreter share the path grammar.
+use crate::query;
 use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
+use std::borrow::Cow;
 pub const SQS_CALLBACK: &str = "arn:aws:states:::sqs:sendMessage.waitForTaskToken";
 pub const SQS: &str = "arn:aws:states:::sqs:sendMessage";
 pub const EVENTS: &str = "arn:aws:states:::events:putEvents";
+pub const SQS_SDK: &str = "arn:aws:states:::aws-sdk:sqs:sendMessage";
+pub const EVENTS_SDK: &str = "arn:aws:states:::aws-sdk:eventbridge:putEvents";
+
+pub fn known_resource(resource: &str) -> bool {
+    matches!(resource,
+        SQS | SQS_CALLBACK | SQS_SDK | EVENTS | EVENTS_SDK
+        | "arn:aws:states:::lambda:invoke"
+        | "arn:aws:states:::lambda:invoke.waitForTaskToken"
+        | "arn:aws:states:::glue:startJobRun.sync"
+        | "arn:aws:states:::dynamodb:getItem"
+        | "arn:aws:states:::dynamodb:putItem"
+        | "arn:aws:states:::dynamodb:updateItem"
+        | "arn:aws:states:::dynamodb:deleteItem"
+        | "arn:aws:states:::aws-sdk:dynamodb:getItem"
+        | "arn:aws:states:::aws-sdk:dynamodb:putItem"
+        | "arn:aws:states:::aws-sdk:dynamodb:updateItem"
+        | "arn:aws:states:::aws-sdk:dynamodb:deleteItem")
+        || crate::activity::resource(resource)
+        || resource.strip_prefix("arn:aws:lambda:").is_some_and(|v| {
+            let mut parts = v.split(':');
+            matches!((parts.next(), parts.next(), parts.next(), parts.next()),
+                (Some(region), Some(account), Some("function"), Some(name))
+                if !region.is_empty() && account.len()==12 && account.bytes().all(|b| b.is_ascii_digit()) && !name.is_empty())
+        })
+}
 pub fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str().ok_or_else(|| anyhow!("expected string {k}"))
 }
@@ -19,7 +46,7 @@ fn fields(v: &Value, allowed: &[&str]) -> Result<()> {
 }
 #[derive(Debug)]
 enum Part<'a> {
-    Key(&'a str),
+    Key(Cow<'a, str>),
     Index(usize),
 }
 fn parts(path: &str) -> Result<Vec<Part<'_>>> {
@@ -31,23 +58,62 @@ fn parts(path: &str) -> Result<Vec<Part<'_>>> {
         ensure!(out.len() < 120, "path exceeds nesting limit");
         if let Some(rest) = s.strip_prefix('.') {
             let end = rest
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-')))
                 .unwrap_or(rest.len());
             ensure!(end > 0, "unsupported path {path}");
-            out.push(Part::Key(&rest[..end]));
+            out.push(Part::Key(Cow::Borrowed(&rest[..end])));
             s = &rest[end..];
         } else if let Some(rest) = s.strip_prefix('[') {
-            let (item, tail) = rest
-                .split_once(']')
-                .ok_or_else(|| anyhow!("unclosed path index"))?;
-            if let Some(key) = item.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
-                ensure!(!key.contains(['\u{5c}', '\'']), "escaped keys unsupported");
+            if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+                let mut escaped = false;
+                let mut end = None;
+                for (i, c) in rest.char_indices().skip(1) {
+                    if escaped {
+                        escaped = false;
+                    } else if c == '\\' {
+                        escaped = true;
+                    } else if c == quote {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                let end = end.ok_or_else(|| anyhow!("unclosed path member"))?;
+                let raw = &rest[1..end];
+                let key = if !raw.contains('\\') {
+                    Cow::Borrowed(raw)
+                } else if quote == '"' {
+                    Cow::Owned(serde_json::from_str(&rest[..=end])?)
+                } else {
+                    let mut key = String::new();
+                    let mut chars = raw.chars();
+                    while let Some(c) = chars.next() {
+                        if c == '\\' {
+                            let next = chars
+                                .next()
+                                .ok_or_else(|| anyhow!("invalid quoted path member"))?;
+                            ensure!(matches!(next, '\'' | '\\'), "invalid path escape");
+                            key.push(next);
+                        } else {
+                            key.push(c);
+                        }
+                    }
+                    Cow::Owned(key)
+                };
+                s = rest[end + 1..]
+                    .strip_prefix(']')
+                    .ok_or_else(|| anyhow!("unclosed path member"))?;
                 out.push(Part::Key(key));
             } else {
-                ensure!(item.bytes().all(|b| b.is_ascii_digit()), "invalid index");
+                let (item, tail) = rest
+                    .split_once(']')
+                    .ok_or_else(|| anyhow!("unclosed path index"))?;
+                ensure!(
+                    !item.is_empty() && item.bytes().all(|b| b.is_ascii_digit()),
+                    "invalid index"
+                );
                 out.push(Part::Index(item.parse()?));
+                s = tail;
             }
-            s = tail;
         } else {
             bail!("unsupported path {path}");
         }
@@ -55,35 +121,140 @@ fn parts(path: &str) -> Result<Vec<Part<'_>>> {
     Ok(out)
 }
 fn lookup<'a>(input: &'a Value, path: &str) -> Result<Option<&'a Value>> {
-    let mut v = input;
-    for p in parts(path)? {
-        let Some(next) = (match p {
-            Part::Key(k) => v.get(k),
-            Part::Index(i) => v.get(i),
-        }) else {
-            return Ok(None);
-        };
-        v = next;
-    }
-    Ok(Some(v))
+    Ok(traverse(input, parts(path)?))
 }
+
+fn traverse<'a>(input: &'a Value, parts: Vec<Part<'_>>) -> Option<&'a Value> {
+    let mut v = input;
+    for p in parts {
+        v = match p {
+            Part::Key(k) => v.get(k.as_ref()),
+            Part::Index(i) => v.get(i),
+        }?;
+    }
+    Some(v)
+}
+fn query_path(path: &str) -> Result<(serde_json_path::JsonPath, bool)> {
+    ensure!(
+        path.len() <= 4096,
+        "JSONPath exceeds the local length limit"
+    );
+    // Limit overlapping node selections before the library builds a node list.
+    let mut quoted = None;
+    let mut escaped = false;
+    let mut recursive = 0;
+    let mut previous = ' ';
+    let mut unions = 0;
+    let mut brackets = 0;
+    let mut nesting = 0;
+    let mut plural = false;
+    for c in path.chars() {
+        if let Some(quote) = quoted {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == quote {
+                quoted = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quoted = Some(c),
+            '.' if previous == '.' => {
+                recursive += 1;
+                plural = true;
+            }
+            ',' => {
+                unions += 1;
+                plural = true;
+            }
+            ':' | '*' | '?' => plural = true,
+            '[' => brackets += 1,
+            '(' => nesting += 1,
+            _ => {}
+        }
+        previous = c;
+    }
+    ensure!(
+        recursive <= 1
+            && unions <= 16
+            && brackets <= 40
+            && nesting <= 20
+            && (unions == 0 || recursive == 0),
+        "JSONPath exceeds the local selector budget"
+    );
+    // More than one union group multiplies matches before the final payload limit applies.
+    ensure!(
+        unions == 0
+            || path
+                .split(']')
+                .filter(|segment| segment.contains(','))
+                .count()
+                <= 1,
+        "JSONPath supports one union segment per expression"
+    );
+    Ok((
+        serde_json_path::JsonPath::parse(path).map_err(|e| anyhow!("{e}"))?,
+        plural,
+    ))
+}
+
+pub(crate) fn validate_read_path(path: &str) -> Result<()> {
+    if parts(path).is_ok() {
+        Ok(())
+    } else {
+        query_path(path).map(|_| ())
+    }
+}
+
+fn read(input: &Value, path: &str) -> Result<Option<Value>> {
+    match parts(path) {
+        Ok(steps) => Ok(traverse(input, steps).cloned()),
+        Err(_) => {
+            let (expression, plural) = query_path(path)?;
+            let results = expression.query(input).all();
+            if !plural {
+                return Ok(results.first().map(|v| (*v).clone()));
+            }
+            if results.len() > 16_384 {
+                return Err(PayloadLimit.into());
+            }
+            let mut remaining = 262144usize.saturating_sub(2 + results.len().saturating_sub(1));
+            let mut output = Vec::with_capacity(results.len());
+            for node in results {
+                charge(&mut remaining, node.to_string().len())?;
+                output.push(node.clone());
+            }
+            Ok(Some(Value::Array(output)))
+        }
+    }
+}
+
+pub(crate) fn dynamic_path(input: &Value, ctx: &Value, expression: &str) -> Result<Value> {
+    let (source, path) = if expression.starts_with("$$") {
+        (ctx, &expression[1..])
+    } else {
+        (input, expression)
+    };
+    read(source, path)?.ok_or_else(|| anyhow!("missing {expression}"))
+}
+
 pub fn select(input: &Value, path: Option<&Value>) -> Result<Value> {
     match path {
         None => Ok(input.clone()),
         Some(Value::Null) => Ok(json!({})),
         Some(v) => {
             let p = v.as_str().ok_or_else(|| anyhow!("expected path"))?;
-            lookup(input, p)?
-                .cloned()
-                .ok_or_else(|| anyhow!("path {p} missing"))
+            read(input, p)?.ok_or_else(|| anyhow!("path {p} missing"))
         }
     }
 }
 #[derive(Debug)]
-pub struct ResultPathConflict(&'static str);
+pub struct ResultPathConflict(String);
 impl std::fmt::Display for ResultPathConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(&self.0)
     }
 }
 impl std::error::Error for ResultPathConflict {}
@@ -95,14 +266,27 @@ pub fn merge(mut raw: Value, result: Value, path: Option<&Value>) -> Result<Valu
     let mut slot = &mut raw;
     for p in parts(v.as_str().ok_or_else(|| anyhow!("expected path"))?)? {
         slot = match p {
-            Part::Key(k) => slot
-                .as_object_mut()
-                .ok_or(ResultPathConflict("ResultPath requires an object"))?
-                .entry(k)
-                .or_insert_with(|| json!({})),
-            Part::Index(i) => slot
-                .get_mut(i)
-                .ok_or(ResultPathConflict("ResultPath index missing"))?,
+            Part::Key(key) => {
+                if !slot.is_object() {
+                    return Err(ResultPathConflict(format!(
+                        r#"Unable to apply step "{key}" to input {slot}"#
+                    ))
+                    .into());
+                }
+                slot.as_object_mut()
+                    .unwrap()
+                    .entry(key.into_owned())
+                    .or_insert_with(|| json!({}))
+            }
+            Part::Index(index) => {
+                if slot.get(index).is_none() {
+                    return Err(ResultPathConflict(format!(
+                        r#"Unable to apply step "{index}" to input {slot}"#
+                    ))
+                    .into());
+                }
+                slot.get_mut(index).unwrap()
+            }
         };
     }
     *slot = result;
@@ -138,18 +322,29 @@ fn expand(v: &Value, input: Option<&Value>, ctx: &Value, remaining: &mut usize) 
                 let expression = val
                     .as_str()
                     .ok_or_else(|| anyhow!("template path must be a string"))?;
-                let (path, source) = if expression.starts_with("$$") {
-                    (&expression[1..], ctx)
-                } else {
-                    (expression, input.unwrap_or(ctx))
-                };
-                if input.is_some() {
-                    let selected =
-                        lookup(source, path)?.ok_or_else(|| anyhow!("missing {expression}"))?;
+                if expression.starts_with("States.") {
+                    let selected = crate::intrinsic::expression(expression, input, ctx)?;
+                    if input.is_some() {
+                        charge(remaining, selected.to_string().len())?;
+                        out[key] = selected;
+                    }
+                } else if let Some(input) = input {
+                    let selected = dynamic_path(input, ctx, expression).map_err(|e| {
+                        if e.to_string().starts_with("missing ") {
+                            anyhow!("The JSONPath '{expression}' specified for the field '{k}' could not be found in the input '{}'", describe_input(input))
+                        } else {
+                            e
+                        }
+                    })?;
                     charge(remaining, selected.to_string().len())?;
-                    out[key] = selected.clone();
+                    out[key] = selected;
                 } else {
-                    parts(path)?;
+                    let path = if expression.starts_with("$$") {
+                        &expression[1..]
+                    } else {
+                        expression
+                    };
+                    validate_read_path(path)?;
                 }
             }
             Ok(out)
@@ -195,28 +390,92 @@ pub fn parameters(state: &Value, input: &Value, ctx: &Value, key: &str) -> Resul
         None => Ok(input.clone()),
     }
 }
-const OPS: &[&str] = &[
-    "StringEquals",
-    "BooleanEquals",
-    "NumericEquals",
-    "NumericGreaterThan",
-    "NumericLessThan",
-    "IsPresent",
-    "IsNull",
-];
-fn rule(r: &Value, input: Option<&Value>, top: bool) -> Result<bool> {
+fn timestamp(value: &Value) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+    chrono::DateTime::parse_from_rfc3339(value.as_str()?).ok()
+}
+
+fn choice_reference<'a>(data: &'a Value, ctx: &'a Value, path: &str) -> Result<Option<&'a Value>> {
+    if path.starts_with("$$") {
+        return lookup(ctx, &path[1..]);
+    }
+    lookup(data, path)
+}
+
+fn order(op: &str, cmp: std::cmp::Ordering) -> bool {
+    match op {
+        "Equals" => cmp.is_eq(),
+        "LessThan" => cmp.is_lt(),
+        "LessThanEquals" => !cmp.is_gt(),
+        "GreaterThan" => cmp.is_gt(),
+        "GreaterThanEquals" => !cmp.is_lt(),
+        _ => false,
+    }
+}
+
+fn wildcard(pattern: &str, value: &str) -> Result<bool> {
+    let mut tokens = Vec::new();
+    let mut pattern = pattern.chars();
+    while let Some(c) = pattern.next() {
+        if c == '*' {
+            tokens.push(None);
+        } else if c == '\\' {
+            let next = pattern
+                .next()
+                .ok_or_else(|| anyhow!("unfinished StringMatches escape"))?;
+            ensure!(matches!(next, '*' | '\\'), "invalid StringMatches escape");
+            tokens.push(Some(next));
+        } else {
+            tokens.push(Some(c));
+        }
+    }
+    let mut at = 0;
+    let mut index = 0;
+    let mut fallback = None;
+    let mut operations = 0;
+    while let Some(c) = value[index..].chars().next() {
+        operations += 1;
+        ensure!(
+            operations <= 2_000_000,
+            "StringMatches evaluation budget exceeded"
+        );
+        match tokens.get(at) {
+            Some(None) => {
+                fallback = Some((at, index));
+                at += 1;
+            }
+            Some(Some(expected)) if c == *expected => {
+                at += 1;
+                index += c.len_utf8();
+            }
+            _ => {
+                let Some((previous, start)) = fallback else {
+                    return Ok(false);
+                };
+                let start = start + value[start..].chars().next().unwrap().len_utf8();
+                fallback = Some((previous, start));
+                index = start;
+                at = previous + 1;
+            }
+        }
+    }
+    Ok(tokens[at..].iter().all(Option::is_none))
+}
+
+fn rule(r: &Value, input: Option<(&Value, &Value)>, top: bool) -> Result<bool> {
     let obj = r
         .as_object()
         .ok_or_else(|| anyhow!("expected Choice rule"))?;
-    let operators: Vec<_> = obj
+    let mut operators = obj
         .keys()
-        .filter(|k| k.as_str() != "Next" && k.as_str() != "Variable")
-        .collect();
+        .filter(|k| k.as_str() != "Next" && k.as_str() != "Variable");
+    let op = operators
+        .next()
+        .ok_or_else(|| anyhow!("invalid Choice rule"))?
+        .as_str();
     ensure!(
-        operators.len() == 1 && (top == obj.contains_key("Next")),
+        operators.next().is_none() && (top == obj.contains_key("Next")),
         "invalid Choice rule"
     );
-    let op = operators[0].as_str();
     let cmp = &r[op];
     if matches!(op, "And" | "Or" | "Not") {
         ensure!(!obj.contains_key("Variable"), "unexpected Variable");
@@ -235,42 +494,189 @@ fn rule(r: &Value, input: Option<&Value>, top: bool) -> Result<bool> {
         }
         return Ok(op == "And");
     }
-    ensure!(OPS.contains(&op), "unsupported Choice operator {op}");
     let path = string(r, "Variable")?;
-    parts(path)?;
-    ensure!(
-        match op {
-            "StringEquals" => cmp.is_string(),
-            "BooleanEquals" | "IsPresent" | "IsNull" => cmp.is_boolean(),
-            _ => cmp.is_number(),
-        },
-        "invalid {op} operand"
-    );
-    let Some(input) = input else { return Ok(false) };
-    let val = lookup(input, path)?;
-    if op == "IsPresent" {
-        return Ok(val.is_some() == cmp.as_bool().unwrap());
+    parts(path.strip_prefix("$$").map_or(path, |_| &path[1..]))?;
+    let (comparison, compare_path) = op
+        .strip_suffix("Path")
+        .map_or((op, false), |base| (base, true));
+    let (kind, predicate) = ["String", "Numeric", "Boolean", "Timestamp"]
+        .into_iter()
+        .find_map(|k| comparison.strip_prefix(k).map(|rest| (k, rest)))
+        .unwrap_or(("", ""));
+    if matches!(
+        op,
+        "IsPresent" | "IsNull" | "IsNumeric" | "IsString" | "IsBoolean" | "IsTimestamp"
+    ) {
+        ensure!(cmp.is_boolean(), "invalid {op} operand");
+    } else if op == "StringMatches" {
+        wildcard(
+            cmp.as_str()
+                .ok_or_else(|| anyhow!("invalid StringMatches operand"))?,
+            "",
+        )?;
+    } else {
+        ensure!(
+            matches!(
+                predicate,
+                "Equals" | "LessThan" | "LessThanEquals" | "GreaterThan" | "GreaterThanEquals"
+            ) && (kind != "Boolean" || predicate == "Equals"),
+            "unsupported Choice operator {op}"
+        );
+        if compare_path {
+            let target = cmp
+                .as_str()
+                .ok_or_else(|| anyhow!("invalid {op} operand"))?;
+            parts(target.strip_prefix("$$").map_or(target, |_| &target[1..]))?;
+        } else {
+            ensure!(
+                match kind {
+                    "String" => cmp.is_string(),
+                    "Numeric" => cmp.is_number(),
+                    "Boolean" => cmp.is_boolean(),
+                    _ => timestamp(cmp).is_some(),
+                },
+                "invalid {op} operand"
+            );
+        }
     }
-    let val = val.ok_or_else(|| anyhow!("missing choice variable {path}"))?;
-    Ok(match op {
-        "IsNull" => val.is_null() == cmp.as_bool().unwrap(),
-        "StringEquals" | "BooleanEquals" => val == cmp,
-        _ => val.as_f64().is_some_and(|v| match op {
-            "NumericLessThan" => v < cmp.as_f64().unwrap(),
-            "NumericGreaterThan" => v > cmp.as_f64().unwrap(),
-            _ => v == cmp.as_f64().unwrap(),
-        }),
-    })
+
+    let Some((input, ctx)) = input else {
+        return Ok(false);
+    };
+    let value = choice_reference(input, ctx, path)?;
+    if op == "IsPresent" {
+        return Ok(value.is_some() == cmp.as_bool().unwrap());
+    }
+    if op.starts_with("Is") {
+        let matched = value.is_some_and(|v| match op {
+            "IsNull" => v.is_null(),
+            "IsNumeric" => v.is_number(),
+            "IsString" => v.is_string(),
+            "IsBoolean" => v.is_boolean(),
+            _ => timestamp(v).is_some(),
+        });
+        return Ok(matched == cmp.as_bool().unwrap());
+    }
+    let value = value.ok_or_else(|| {
+        anyhow!(
+            "Invalid path '{path}': The choice state's condition path references an invalid value."
+        )
+    })?;
+    if op == "StringMatches" {
+        return value
+            .as_str()
+            .map_or(Ok(false), |s| wildcard(cmp.as_str().unwrap(), s));
+    }
+    let cmp = if compare_path {
+        let target = cmp.as_str().unwrap();
+        choice_reference(input, ctx, target)?.ok_or_else(|| anyhow!("Invalid path '{target}': The choice state's condition path references an invalid value."))?
+    } else {
+        cmp
+    };
+    let ordering = match kind {
+        "String" => value.as_str().zip(cmp.as_str()).map(|(a, b)| a.cmp(b)),
+        "Numeric" => value
+            .as_f64()
+            .zip(cmp.as_f64())
+            .and_then(|(a, b)| a.partial_cmp(&b)),
+        "Boolean" => value.as_bool().zip(cmp.as_bool()).map(|(a, b)| a.cmp(&b)),
+        _ => timestamp(value).zip(timestamp(cmp)).map(|(a, b)| a.cmp(&b)),
+    };
+    Ok(ordering.is_some_and(|cmp| order(predicate, cmp)))
 }
-pub fn choice<'a>(s: &'a Value, data: &Value) -> Result<Option<&'a str>> {
+
+pub fn choice<'a>(s: &'a Value, data: &Value, context: &Value) -> Result<Option<&'a str>> {
     for r in s["Choices"].as_array().unwrap() {
-        if rule(r, Some(data), true)? {
+        if rule(r, Some((data, context)), true)? {
             return Ok(r["Next"].as_str());
         }
     }
     Ok(s["Default"].as_str())
 }
-fn validate_handlers(s: &Value, k: &str, states: &serde_json::Map<String, Value>) -> Result<()> {
+
+fn describe_input(input: &Value) -> String {
+    struct Spaced;
+    impl serde_json::ser::Formatter for Spaced {
+        fn begin_object_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            writer: &mut W,
+        ) -> std::io::Result<()> {
+            writer.write_all(b": ")
+        }
+        fn begin_object_key<W: ?Sized + std::io::Write>(
+            &mut self,
+            writer: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if first {
+                Ok(())
+            } else {
+                writer.write_all(b", ")
+            }
+        }
+        fn begin_array_value<W: ?Sized + std::io::Write>(
+            &mut self,
+            writer: &mut W,
+            first: bool,
+        ) -> std::io::Result<()> {
+            if first {
+                Ok(())
+            } else {
+                writer.write_all(b", ")
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    if serde::Serialize::serialize(
+        input,
+        &mut serde_json::Serializer::with_formatter(&mut bytes, Spaced),
+    )
+    .is_ok()
+        && let Ok(input) = String::from_utf8(bytes)
+    {
+        return input;
+    }
+    input.to_string()
+}
+
+pub fn fail_value(
+    state: &Value,
+    data: &Value,
+    context: &Value,
+    field: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    if let Some(value) = state[field].as_str() {
+        return Ok(Some(value.to_owned()));
+    }
+    let Some(expr) = state[path].as_str() else {
+        return Ok(None);
+    };
+    let value = if expr.starts_with("States.") {
+        crate::intrinsic::expression(expr, Some(data), context)?
+    } else {
+        dynamic_path(data, context, expr).map_err(|e| {
+            if e.to_string().starts_with("missing ") {
+                anyhow!("The JSONPath '{expr}' specified for the field '{path}' could not be found in the input '{}'", describe_input(data))
+            } else {
+                e
+            }
+        })?
+    };
+    Ok(Some(
+        value
+            .as_str()
+            .ok_or_else(|| anyhow!("{path} must resolve to a string"))?
+            .to_owned(),
+    ))
+}
+
+fn validate_handlers(
+    s: &Value,
+    k: &str,
+    states: &serde_json::Map<String, Value>,
+    jsonata: bool,
+) -> Result<()> {
     let Some(v) = s.get(k) else { return Ok(()) };
     let a = v.as_array().ok_or_else(|| anyhow!("invalid {k}"))?;
     for (i, h) in a.iter().enumerate() {
@@ -285,6 +691,8 @@ fn validate_handlers(s: &Value, k: &str, states: &serde_json::Map<String, Value>
                     "MaxDelaySeconds",
                     "JitterStrategy",
                 ]
+            } else if jsonata {
+                &["ErrorEquals", "Next", "Assign", "Output"]
             } else {
                 &["ErrorEquals", "Next", "ResultPath"]
             },
@@ -308,7 +716,11 @@ fn validate_handlers(s: &Value, k: &str, states: &serde_json::Map<String, Value>
                 states.contains_key(string(h, "Next")?),
                 "unknown Catch target"
             );
-            validate_path(h, "ResultPath")?;
+            if jsonata {
+                query::validate_fields(h, &["Assign", "Output"])?;
+            } else {
+                validate_path(h, "ResultPath")?;
+            }
         } else {
             for (key, min) in [
                 ("IntervalSeconds", 1),
@@ -337,11 +749,22 @@ fn validate_handlers(s: &Value, k: &str, states: &serde_json::Map<String, Value>
 }
 pub(crate) fn validate_path(s: &Value, k: &str) -> Result<()> {
     if let Some(v) = s.get(k).filter(|v| !v.is_null()) {
-        parts(v.as_str().ok_or_else(|| anyhow!("invalid {k}"))?)?;
+        let path = v.as_str().ok_or_else(|| anyhow!("invalid {k}"))?;
+        if k == "ResultPath" {
+            parts(path)?;
+        } else {
+            validate_read_path(path.strip_prefix("$$").map_or(path, |_| &path[1..]))?;
+        }
     }
     Ok(())
 }
 pub fn validate(d: &Value) -> Result<()> {
+    validate_scope(d, false, true)
+}
+pub(crate) fn validate_format(d: &Value) -> Result<()> {
+    validate_scope(d, false, false)
+}
+fn validate_scope(d: &Value, inherited: bool, local: bool) -> Result<()> {
     fields(
         d,
         &[
@@ -354,15 +777,15 @@ pub fn validate(d: &Value) -> Result<()> {
         ],
     )?;
     ensure!(
-        d.get("QueryLanguage").is_none_or(|v| v == "JSONPath")
+        d.get("QueryLanguage")
+            .is_none_or(|v| v == "JSONata" || (!inherited && v == "JSONPath"))
             && d.get("Version").is_none_or(|v| v == "1.0"),
-        "requires ASL 1.0 JSONPath"
+        "requires ASL 1.0 with a valid QueryLanguage"
     );
+    let default_jsonata = inherited || query::jsonata(d);
     if let Some(timeout) = d.get("TimeoutSeconds") {
         ensure!(
-            timeout
-                .as_u64()
-                .is_some_and(|value| (1..=31_536_000).contains(&value)),
+            timeout.as_u64().is_some_and(|value| value <= 31_536_000),
             "invalid workflow TimeoutSeconds"
         );
     }
@@ -380,9 +803,19 @@ pub fn validate(d: &Value) -> Result<()> {
             "invalid state name"
         );
         let ty = string(s, "Type")?;
-        let mut keys = vec!["Type", "Comment"];
+        ensure!(
+            s.get("QueryLanguage")
+                .is_none_or(|v| v == "JSONata" || (!default_jsonata && v == "JSONPath")),
+            "invalid state QueryLanguage"
+        );
+        let jsonata = default_jsonata || query::jsonata(s);
+        let mut keys = vec!["Type", "Comment", "QueryLanguage"];
         if ty != "Fail" {
-            keys.extend(["InputPath", "OutputPath"]);
+            if jsonata {
+                keys.extend(["Assign", "Output"]);
+            } else {
+                keys.extend(["InputPath", "OutputPath"]);
+            }
         }
         if matches!(ty, "Task" | "Pass" | "Wait" | "Parallel" | "Map") {
             keys.extend(["Next", "End"]);
@@ -413,9 +846,15 @@ pub fn validate(d: &Value) -> Result<()> {
                     "HeartbeatSeconds",
                     "HeartbeatSecondsPath",
                 ]);
+                if jsonata {
+                    keys.push("Arguments");
+                }
+                let resource = string(s, "Resource")?;
                 ensure!(
-                    matches!(string(s, "Resource")?, SQS | SQS_CALLBACK | EVENTS)
-                        || crate::activity::resource(string(s, "Resource")?),
+                    known_resource(resource)
+                        || (!local
+                            && (resource.starts_with("arn:aws:states:::")
+                                || resource.contains(":lambda:"))),
                     "unsupported Task resource"
                 );
                 for (fixed, path) in [
@@ -428,7 +867,8 @@ pub fn validate(d: &Value) -> Result<()> {
                     );
                     if let Some(v) = s.get(fixed) {
                         ensure!(
-                            v.as_u64().is_some_and(|n| (1..=31_536_000).contains(&n)),
+                            v.as_u64().is_some_and(|n| (1..=99_999_999).contains(&n))
+                                || (jsonata && query::is_expression(v)),
                             "invalid {fixed}"
                         );
                     }
@@ -438,8 +878,8 @@ pub fn validate(d: &Value) -> Result<()> {
                 }
                 if s.get("HeartbeatSeconds").is_some() || s.get("HeartbeatSecondsPath").is_some() {
                     ensure!(
-                        s["Resource"] == SQS_CALLBACK
-                            || crate::activity::resource(string(s, "Resource")?),
+                        resource.ends_with(".waitForTaskToken")
+                            || crate::activity::resource(resource),
                         "heartbeats require a callback task"
                     );
                 }
@@ -452,22 +892,25 @@ pub fn validate(d: &Value) -> Result<()> {
                     );
                 }
                 for k in ["Retry", "Catch"] {
-                    validate_handlers(s, k, states)?;
+                    validate_handlers(s, k, states, jsonata)?;
                 }
             }
             "Parallel" | "Map" => {
                 keys.extend(["ResultSelector", "ResultPath", "Retry", "Catch"]);
                 for k in ["Retry", "Catch"] {
-                    validate_handlers(s, k, states)?;
+                    validate_handlers(s, k, states, jsonata)?;
                 }
                 if ty == "Parallel" {
                     keys.extend(["Branches", "Parameters"]);
+                    if jsonata {
+                        keys.push("Arguments");
+                    }
                     let branches = s["Branches"]
                         .as_array()
                         .filter(|a| (1..=40).contains(&a.len()))
                         .ok_or_else(|| anyhow!("requires 1 to 40 branches"))?;
                     for branch in branches {
-                        validate(branch)?;
+                        validate_scope(branch, default_jsonata, local)?;
                     }
                 } else {
                     keys.extend([
@@ -478,6 +921,9 @@ pub fn validate(d: &Value) -> Result<()> {
                         "Parameters",
                         "MaxConcurrency",
                     ]);
+                    if jsonata {
+                        keys.push("Items");
+                    }
                     ensure!(
                         s.get("ItemProcessor").is_some() != s.get("Iterator").is_some(),
                         "requires one ItemProcessor or Iterator"
@@ -503,7 +949,7 @@ pub fn validate(d: &Value) -> Result<()> {
                             ensure!(config["Mode"] == "INLINE", "invalid Map mode");
                         }
                     }
-                    if distributed {
+                    if distributed || !local {
                         keys.extend([
                             "Label",
                             "MaxConcurrencyPath",
@@ -512,15 +958,18 @@ pub fn validate(d: &Value) -> Result<()> {
                             "ToleratedFailurePercentage",
                             "ToleratedFailurePercentagePath",
                         ]);
-                        crate::map_run::validate(s)?;
+                        if distributed {
+                            crate::map_run::validate(s)?;
+                        }
                     }
-                    validate(&processor)?;
+                    validate_scope(&processor, default_jsonata, local)?;
                     if s.get("ItemsPath").is_some() {
-                        parts(string(s, "ItemsPath")?)?;
+                        validate_path(s, "ItemsPath")?;
                     }
                     if !distributed && let Some(v) = s.get("MaxConcurrency") {
                         ensure!(
-                            v.as_u64().is_some_and(|n| n <= 40),
+                            v.as_u64().is_some_and(|n| n <= 40)
+                                || (jsonata && query::is_expression(v)),
                             "MaxConcurrency must be between 0 and 40"
                         );
                     }
@@ -541,9 +990,15 @@ pub fn validate(d: &Value) -> Result<()> {
                     "expected one Wait duration"
                 );
                 if let Some(v) = s.get("Seconds") {
-                    ensure!(v.as_u64().is_some_and(|n| n <= 99999999), "invalid Seconds");
+                    ensure!(
+                        v.as_u64().is_some_and(|n| n <= 99999999)
+                            || (jsonata && query::is_expression(v)),
+                        "invalid Seconds"
+                    );
                 }
-                if let Some(v) = s.get("Timestamp") {
+                if let Some(v) = s.get("Timestamp")
+                    && !(jsonata && query::is_expression(v))
+                {
                     chrono::DateTime::parse_from_rfc3339(
                         v.as_str().ok_or_else(|| anyhow!("invalid Timestamp"))?,
                     )?;
@@ -561,7 +1016,16 @@ pub fn validate(d: &Value) -> Result<()> {
                     .filter(|a| !a.is_empty())
                     .ok_or_else(|| anyhow!("expected Choices"))?;
                 for r in choices {
-                    rule(r, None, true)?;
+                    if jsonata {
+                        fields(r, &["Condition", "Assign", "Output", "Next"])?;
+                        ensure!(
+                            query::is_expression(&r["Condition"]),
+                            "Condition must be a JSONata expression"
+                        );
+                        query::validate_fields(r, &["Condition", "Assign", "Output"])?;
+                    } else {
+                        rule(r, None, true)?;
+                    }
                     ensure!(
                         states.contains_key(string(r, "Next")?),
                         "unknown Choice target"
@@ -575,10 +1039,24 @@ pub fn validate(d: &Value) -> Result<()> {
                 }
             }
             "Fail" => {
-                keys.extend(["Error", "Cause"]);
-                for k in ["Error", "Cause"] {
-                    if s.get(k).is_some() {
-                        string(s, k)?;
+                keys.extend(["Error", "Cause", "ErrorPath", "CausePath"]);
+                for (field, path) in [("Error", "ErrorPath"), ("Cause", "CausePath")] {
+                    ensure!(
+                        !(s.get(field).is_some() && s.get(path).is_some()),
+                        "conflicting {field} fields"
+                    );
+                    if s.get(field).is_some() {
+                        string(s, field)?;
+                    }
+                    if let Some(expr) = s.get(path) {
+                        let expr = expr.as_str().ok_or_else(|| anyhow!("invalid {path}"))?;
+                        if expr.starts_with("States.") {
+                            crate::intrinsic::expression(expr, None, &Value::Null)?;
+                        } else {
+                            validate_read_path(
+                                expr.strip_prefix("$$").map_or(expr, |_| &expr[1..]),
+                            )?;
+                        }
                     }
                 }
             }
@@ -586,13 +1064,53 @@ pub fn validate(d: &Value) -> Result<()> {
             _ => bail!("unsupported state {ty}"),
         }
         fields(s, &keys)?;
-        for k in ["InputPath", "OutputPath", "ResultPath"] {
-            validate_path(s, k)?;
-        }
-        for k in ["Parameters", "ResultSelector", "ItemSelector"] {
-            if let Some(v) = s.get(k) {
-                ensure!(v.is_object(), "expected object {k}");
-                template(v, None, &Value::Null)?;
+        if jsonata {
+            for field in [
+                "InputPath",
+                "OutputPath",
+                "ResultPath",
+                "ResultSelector",
+                "Parameters",
+                "ItemsPath",
+                "Result",
+                "TimeoutSecondsPath",
+                "HeartbeatSecondsPath",
+                "SecondsPath",
+                "TimestampPath",
+                "ErrorPath",
+                "CausePath",
+            ] {
+                ensure!(
+                    s.get(field).is_none(),
+                    "Field '{field}' is not supported in JSONata states"
+                );
+            }
+            query::validate_fields(
+                s,
+                &[
+                    "Assign",
+                    "Output",
+                    "Arguments",
+                    "Items",
+                    "ItemSelector",
+                    "Error",
+                    "Cause",
+                    "TimeoutSeconds",
+                    "HeartbeatSeconds",
+                    "MaxConcurrency",
+                    "Seconds",
+                    "Timestamp",
+                ],
+            )?;
+        } else {
+            for k in ["InputPath", "OutputPath", "ResultPath"] {
+                validate_path(s, k)?;
+            }
+            for k in ["Parameters", "ResultSelector", "ItemSelector"] {
+                if let Some(v) = s.get(k) {
+                    ensure!(v.is_object(), "expected object {k}");
+                    template(v, None, &Value::Null)?;
+                }
             }
         }
     }
