@@ -1,0 +1,39 @@
+name: Linux verification
+on: [pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  standard:
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify locked Rust build
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo build --locked --release
+      - name: Exercise signed SDK and recovery
+        env:
+          WORKFLOW_BIN: target/release/weeny-step-functions
+        run: |
+          python3 -m venv "$RUNNER_TEMP/sdk"
+          "$RUNNER_TEMP/sdk/bin/pip" install -r tests/requirements.txt
+          "$RUNNER_TEMP/sdk/bin/python" -m unittest discover -s tests -v
+          "$RUNNER_TEMP/sdk/bin/python" tests/compare.py --check
+      - name: Build reference services and run the scheduled receipt
+        env:
+          WORKFLOW_BIN: target/release/weeny-step-functions
+        run: |
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/reference-build"
+          while read -r service revision; do
+            source_dir="$RUNNER_TEMP/$service"
+            git init "$source_dir"
+            git -C "$source_dir" fetch --depth=1 "https://github.com/weeny-cloud/$service.git" "$revision"
+            git -C "$source_dir" checkout --detach FETCH_HEAD
+            cargo build --manifest-path "$source_dir/Cargo.toml" --locked --release
+          done < tests/reference-revisions.txt
+          "$RUNNER_TEMP/sdk/bin/python" tests/stack.py --bin-dir "$CARGO_TARGET_DIR/release"

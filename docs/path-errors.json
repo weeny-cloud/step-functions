@@ -1,0 +1,22 @@
+{
+  "weeny/result-path": {
+    "status": "FAILED",
+    "error": "States.ResultPathMatchFailure",
+    "cause": "ResultPath requires an object"
+  },
+  "weeny/missing-parameter": {
+    "status": "FAILED",
+    "error": "States.Runtime",
+    "cause": "missing $.absent"
+  },
+  "emulator/result-path": {
+    "status": "FAILED",
+    "error": "States.ReferencePathConflict",
+    "cause": "Unable to apply step \"score\" to input \"scalar\""
+  },
+  "emulator/missing-parameter": {
+    "status": "FAILED",
+    "error": "States.Runtime",
+    "cause": "An error occurred while executing the state 'P' (entered at the event id #2). The JSONPath '$.absent' specified for the field 'QueueUrl.$' could not be found in the input '\"scalar\"'"
+  }
+}

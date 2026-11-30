@@ -1,0 +1,25 @@
+{
+  "scheduled_run": "SUCCEEDED",
+  "receipt": {
+    "execution": "arn:aws:states:us-east-1:000000000000:execution:scheduled-receipts:schedule-b6d2c9726a18213c34d43ad2eb65fdf798f92c95386dd18615f2e05f96c6aaa2",
+    "order": "order-17"
+  },
+  "event": {
+    "account": "000000000000",
+    "detail": {
+      "messageId": "5db00e44-03b6-48f8-91c9-9cd278d48675",
+      "order": "order-17"
+    },
+    "detail-type": "ReceiptQueued",
+    "id": "01a22cda-002d-7733-b2b1-1ff9f392a12f",
+    "region": "us-east-1",
+    "resources": [
+      "arn:aws:states:us-east-1:000000000000:execution:scheduled-receipts:schedule-b6d2c9726a18213c34d43ad2eb65fdf798f92c95386dd18615f2e05f96c6aaa2",
+      "arn:aws:states:us-east-1:000000000000:stateMachine:scheduled-receipts"
+    ],
+    "source": "orders",
+    "time": "2026-11-30T14:26:54.125Z",
+    "version": "0"
+  },
+  "history_events": 18
+}

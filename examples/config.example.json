@@ -1,0 +1,22 @@
+{
+  "listen": "127.0.0.1:8620",
+  "region": "us-east-1",
+  "account_id": "000000000000",
+  "role_arn": "arn:aws:iam::000000000000:role/workflow",
+  "access_key": "workflow-local",
+  "secret_key": "replace-with-your-private-api-secret",
+  "queues": {
+    "http://127.0.0.1:9324/000000000000/receipts": {
+      "endpoint": "http://127.0.0.1:9324",
+      "access_key": "queue-local",
+      "secret_key": "replace-with-private-queue-secret"
+    }
+  },
+  "buses": {
+    "default": {
+      "endpoint": "http://127.0.0.1:8580",
+      "access_key": "events-local",
+      "secret_key": "replace-with-private-eventbridge-secret"
+    }
+  }
+}

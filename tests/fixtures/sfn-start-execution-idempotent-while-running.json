@@ -1,0 +1,673 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "sfn-start-execution-idempotent-while-running",
+  "scenario": "start-execution-idempotent-while-running",
+  "task": "StartExecution is idempotent only while the execution is RUNNING and only for a byte-identical input: the repeat returns the original executionArn and startDate, while a whitespace-only or value change is ExecutionAlreadyExists. StopExecution on an already-stopped execution returns the ORIGINAL stopDate and does not apply its new error/cause; after the stop even an identical repeat is rejected.",
+  "metadata": {
+    "source": "recorded",
+    "service": "sfn",
+    "capture_region": "us-west-2",
+    "smithy_model": "present",
+    "smithy_namespace": "com.amazonaws.sfn"
+  },
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    },
+    {
+      "name": "sm_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 2,
+        "path": "$.stateMachineArn"
+      }
+    },
+    {
+      "name": "sm_name",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 2,
+        "path": "$.stateMachineArn"
+      },
+      "transform": {
+        "op": "after_last",
+        "sep": ":"
+      }
+    },
+    {
+      "name": "exec_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "task",
+        "step": 3,
+        "path": "$.executionArn"
+      }
+    },
+    {
+      "name": "start_date",
+      "kind": "minted",
+      "origin": {
+        "phase": "task",
+        "step": 3,
+        "path": "$.startDate"
+      }
+    },
+    {
+      "name": "stop_date",
+      "kind": "minted",
+      "origin": {
+        "phase": "task",
+        "step": 8,
+        "path": "$.stopDate"
+      }
+    },
+    {
+      "name": "role_name",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.RoleName"
+      }
+    },
+    {
+      "name": "role_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.Arn"
+      }
+    }
+  ],
+  "phases": [
+    {
+      "name": "setup",
+      "kind": "script"
+    },
+    {
+      "name": "task",
+      "kind": "script"
+    },
+    {
+      "name": "teardown",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "setup",
+      "service": "iam",
+      "operation": "CreateRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "CreateRole",
+          "Version": "2010-05-08",
+          "RoleName": "sim2real-probe-sfn-exec-{{$generated_uuid}}",
+          "AssumeRolePolicyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"Service\": \"states.amazonaws.com\"}, \"Action\": \"sts:AssumeRole\"}]}",
+          "Description": "sim2real-probe sfn wire fixture execution role"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    },
+    {
+      "index": 2,
+      "phase": "setup",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "sim2real-probe-sfn-exec-{{$generated_uuid}}",
+          "definition": "{\"StartAt\": \"W\", \"States\": {\"W\": {\"Type\": \"Wait\", \"Seconds\": 600, \"End\": true}}}",
+          "roleArn": "{{role_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only"
+      },
+      "delay_before": 10.0
+    },
+    {
+      "index": 3,
+      "phase": "task",
+      "service": "states",
+      "operation": "StartExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}",
+          "name": "sim2real-probe-exec-1",
+          "input": "{\"a\":1}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "executionArn": "arn:aws:states:{{region}}:{{account}}:execution:{{sm_name}}:sim2real-probe-exec-1",
+          "startDate": 1791779348.585
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.startDate",
+            "policy": "type"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      }
+    },
+    {
+      "index": 4,
+      "phase": "task",
+      "service": "states",
+      "operation": "StartExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}",
+          "name": "sim2real-probe-exec-1",
+          "input": "{\"a\":1}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "executionArn": "{{exec_arn}}",
+          "startDate": "{{start_date}}"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.startDate",
+            "policy": "shape:json-document"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      }
+    },
+    {
+      "index": 5,
+      "phase": "task",
+      "service": "states",
+      "operation": "StartExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}",
+          "name": "sim2real-probe-exec-1",
+          "input": "{\"a\": 1}"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#ExecutionAlreadyExists",
+          "message": "Execution Already Exists: '{{exec_arn}}'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 6,
+      "phase": "task",
+      "service": "states",
+      "operation": "StartExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}",
+          "name": "sim2real-probe-exec-1",
+          "input": "{\"a\":2}"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#ExecutionAlreadyExists",
+          "message": "Execution Already Exists: '{{exec_arn}}'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 7,
+      "phase": "task",
+      "service": "states",
+      "operation": "DescribeExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "executionArn": "{{exec_arn}}",
+          "input": "{\"a\":1}",
+          "inputDetails": {
+            "__type": "com.amazonaws.swf.base.model#CloudWatchEventsExecutionDataDetails",
+            "included": true
+          },
+          "name": "sim2real-probe-exec-1",
+          "redriveCount": 0,
+          "redriveStatus": "NOT_REDRIVABLE",
+          "redriveStatusReason": "Execution is RUNNING and cannot be redriven",
+          "startDate": "{{start_date}}",
+          "stateMachineArn": "{{sm_arn}}",
+          "status": "RUNNING"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.startDate",
+            "policy": "shape:json-document"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      }
+    },
+    {
+      "index": 8,
+      "phase": "task",
+      "service": "states",
+      "operation": "StopExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StopExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "stopDate": 1791779349.723
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.stopDate",
+            "policy": "type"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      }
+    },
+    {
+      "index": 9,
+      "phase": "task",
+      "service": "states",
+      "operation": "StopExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StopExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_arn}}",
+          "error": "sim2real.Late",
+          "cause": "second stop on a terminal execution"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "stopDate": "{{stop_date}}"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.stopDate",
+            "policy": "shape:json-document"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "delay_before": 2.0
+    },
+    {
+      "index": 10,
+      "phase": "task",
+      "service": "states",
+      "operation": "DescribeExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "executionArn": "{{exec_arn}}",
+          "input": "{\"a\":1}",
+          "inputDetails": {
+            "__type": "com.amazonaws.swf.base.model#CloudWatchEventsExecutionDataDetails",
+            "included": true
+          },
+          "name": "sim2real-probe-exec-1",
+          "redriveCount": 0,
+          "redriveStatus": "REDRIVABLE",
+          "startDate": "{{start_date}}",
+          "stateMachineArn": "{{sm_arn}}",
+          "status": "ABORTED",
+          "stopDate": "{{stop_date}}"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.startDate",
+            "policy": "shape:json-document"
+          },
+          {
+            "path": "$.stopDate",
+            "policy": "shape:json-document"
+          },
+          {
+            "path": "$.error",
+            "policy": "expect_absent"
+          },
+          {
+            "path": "$.cause",
+            "policy": "expect_absent"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      }
+    },
+    {
+      "index": 11,
+      "phase": "task",
+      "service": "states",
+      "operation": "StartExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}",
+          "name": "sim2real-probe-exec-1",
+          "input": "{\"a\":1}"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#ExecutionAlreadyExists",
+          "message": "Execution Already Exists: '{{exec_arn}}'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 12,
+      "phase": "teardown",
+      "service": "states",
+      "operation": "DeleteStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DeleteStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only"
+      }
+    },
+    {
+      "index": 13,
+      "phase": "teardown",
+      "service": "iam",
+      "operation": "DeleteRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "DeleteRole",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    }
+  ],
+  "tags": [
+    "axis:happy-path",
+    "cap:c3",
+    "dp:api",
+    "plane:control",
+    "plane:data"
+  ]
+}

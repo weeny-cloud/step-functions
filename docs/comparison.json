@@ -1,0 +1,313 @@
+{
+  "weeny": [
+    {
+      "fixture": "create-state-machine-rejects-unknown-aws-sdk-operation",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": [
+        "$.message: value differs"
+      ]
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 3,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 4,
+      "operation": "DescribeExecution",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 5,
+      "operation": "GetExecutionHistory",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 6,
+      "operation": "GetExecutionHistory",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 7,
+      "operation": "GetExecutionHistory",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 8,
+      "operation": "GetExecutionHistory",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 3,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 4,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 5,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 6,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 7,
+      "operation": "DescribeExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 8,
+      "operation": "StopExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 9,
+      "operation": "StopExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 10,
+      "operation": "DescribeExecution",
+      "differences": [
+        "$.redriveStatus: value differs",
+        "$.redriveStatusReason: extra"
+      ]
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 11,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 3,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 4,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 5,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 6,
+      "operation": "DescribeStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "state-machine-describe-applies-defaults-and-omits-revision",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "state-machine-describe-applies-defaults-and-omits-revision",
+      "step": 3,
+      "operation": "DescribeStateMachine",
+      "differences": []
+    }
+  ],
+  "aws_emulator": [
+    {
+      "fixture": "create-state-machine-rejects-unknown-aws-sdk-operation",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": [
+        "HTTP 200, expected 400"
+      ]
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 3,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 4,
+      "operation": "DescribeExecution",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 5,
+      "operation": "GetExecutionHistory",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 6,
+      "operation": "GetExecutionHistory",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 7,
+      "operation": "GetExecutionHistory",
+      "differences": []
+    },
+    {
+      "fixture": "get-execution-history-max-results-bounds",
+      "step": 8,
+      "operation": "GetExecutionHistory",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 3,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 4,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 5,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 6,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 7,
+      "operation": "DescribeExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 8,
+      "operation": "StopExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 9,
+      "operation": "StopExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 10,
+      "operation": "DescribeExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-start-execution-idempotent-while-running",
+      "step": 11,
+      "operation": "StartExecution",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 3,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 4,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 5,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "sfn-state-machine-create-idempotent-repeat",
+      "step": 6,
+      "operation": "DescribeStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "state-machine-describe-applies-defaults-and-omits-revision",
+      "step": 2,
+      "operation": "CreateStateMachine",
+      "differences": []
+    },
+    {
+      "fixture": "state-machine-describe-applies-defaults-and-omits-revision",
+      "step": 3,
+      "operation": "DescribeStateMachine",
+      "differences": []
+    }
+  ]
+}
