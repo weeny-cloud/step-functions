@@ -61,6 +61,8 @@ class Node(Server):
             "--detach",
             "--network",
             self.network,
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
             "--network-alias",
             f"voter-{self.voter}",
             "--add-host",
