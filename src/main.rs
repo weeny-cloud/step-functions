@@ -112,15 +112,12 @@ async fn main() -> Result<()> {
             .timeout(Duration::from_secs(8))
             .build()?,
     });
-    let mut workers = tokio::task::JoinSet::new();
-    for _ in 0..4 {
-        workers.spawn(engine::worker(app.clone()));
-    }
+    let worker = tokio::spawn(engine::worker(app.clone()));
     let router = Router::new()
         .route("/", post(api::request))
         .route("/healthz", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(8 * 1024 * 1024))
         .with_state(app);
-    tokio::select! {result=axum::serve(listener,router).into_future()=>result?, worker=workers.join_next()=>{worker.context("workers stopped")???;}}
+    tokio::select! {result=axum::serve(listener,router).into_future()=>result?, result=worker=>result??,}
     Ok(())
 }

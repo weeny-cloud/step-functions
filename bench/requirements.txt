@@ -1,0 +1,5 @@
+-r ../tests/requirements.txt
+dbos==3.7.0
+sqlalchemy==2.1.9
+temporalio==1.37.0
+httpx==0.29.0

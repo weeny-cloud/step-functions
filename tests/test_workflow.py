@@ -24,6 +24,7 @@ class Workflow(unittest.TestCase):
         self.release = threading.Event()
         self.calls = []
         self.responses = []
+        self.on_receive = None
 
         class Sink(BaseHTTPRequestHandler):
             def log_message(handler, *args):
@@ -35,6 +36,8 @@ class Workflow(unittest.TestCase):
                         handler.rfile.read(int(handler.headers["Content-Length"]))
                     )
                 )
+                if self.on_receive:
+                    self.on_receive()
                 status, obj, pause = self.responses.pop(0)
                 self.received.set()
                 if pause:
@@ -140,6 +143,51 @@ class Workflow(unittest.TestCase):
             [e["taskFailedEventDetails"]["error"] for e in failed],
             ["Weeny.AmbiguousTask"],
         )
+
+    def test_dispatch_and_local_history_visible_at_external_acceptance(self):
+        s = self.server
+        snapshots = []
+
+        def observe():
+            with closing(sqlite3.connect(s.directory / "data/workflow.sqlite")) as db:
+                phase, last, event = db.execute("""
+                    SELECT phase, json_extract(snapshot,'$.last'), event FROM runs
+                    JOIN history USING(arn) ORDER BY id DESC LIMIT 1
+                """).fetchone()
+            snapshots.append((phase, last, json.loads(event)["type"]))
+
+        self.on_receive = observe
+        self.responses = [(200, {"MessageId": "ok"}, False)]
+        machine = s.create(
+            {"local": {"Type": "Pass", "Next": "send"}, "send": self.task}
+        )
+        a = s.run(machine, data='{"id":"durable-claim"}')
+        self.assertEqual(s.finished(a)["status"], "SUCCEEDED")
+        started = next(e for e in s.history(a) if e["type"] == "TaskStarted")
+        self.assertEqual(snapshots, [("inflight", started["id"], "TaskStarted")])
+
+    def test_local_loop_yields_to_other_runs_and_stop(self):
+        s = self.server
+        loop = s.create(
+            {
+                "choose": {
+                    "Type": "Choice",
+                    "Choices": [
+                        {"Variable": "$.stop", "IsPresent": True, "Next": "done"}
+                    ],
+                    "Default": "spin",
+                },
+                "spin": {"Type": "Pass", "Next": "choose"},
+                "done": {"Type": "Succeed"},
+            },
+            "loop",
+        )
+        once = s.create({"done": {"Type": "Succeed"}}, "once")
+        a = s.run(loop)
+        eventually(lambda: len(s.history(a)) >= 17)
+        self.assertEqual(s.finished(s.run(once))["status"], "SUCCEEDED")
+        s.client.stop_execution(executionArn=a)
+        self.assertEqual(s.describe(a)["status"], "ABORTED")
 
     def test_stop_fences_inflight_result(self):
         s = self.server

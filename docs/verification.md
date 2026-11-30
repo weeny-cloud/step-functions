@@ -44,7 +44,9 @@ The Rust suite covers ResultPath merging, the inclusive payload quota and the pe
 
 SIGKILL tests establish process-crash recovery. An oversized connector success response also exercised an explicit quota retrier after the sink had accepted the first call. The sink received the same business ID twice and the run completed on its second response. The clock and counter edge cases use a stopped database with a backdated start or a preseeded counter. Physical power loss, volume loss, failover between hosts and replication were outside these checks.
 
-## Throughput and latency
+## Initial release measurements
+
+The following figures describe the initial four-worker implementation. The subsequent dispatcher change has its own before-and-after comparison with a fresh baseline. [Peer benchmarks and current measurements](performance.md)
 
 The workload uses a signed StartExecution per order followed by Choice, Wait, SQS SendMessage, EventBridge PutEvents and Succeed. Every input includes a 1,024-byte customer note. The Queue and EventBridge processes store and deliver real messages. The EventBridge rule forwards each outcome to a second queue. A single scheduled run verifies both messages before each benchmark invocation. The timed batches start directly through the Step Functions API.
 

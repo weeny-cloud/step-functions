@@ -88,6 +88,126 @@ def benchmark(server, machine, count, concurrency, label):
     )
 
 
+def services(stack, tmp, bin_dir):
+    endpoints = {}
+    clients = {}
+    for name in ("sqs", "events", "scheduler"):
+        endpoints[name] = f"http://127.0.0.1:{port()}"
+        clients[name] = sdk(
+            name, endpoints[name], name, "isolated-local-fixture-secret-123456789"
+        )
+    sqs, events, scheduler = (clients[k] for k in ("sqs", "events", "scheduler"))
+    binary = bin_dir / "weeny-queue"
+    proc = launch(
+        stack,
+        tmp,
+        binary,
+        [
+            "serve",
+            "--listen",
+            endpoints["sqs"][7:],
+            "--public-url",
+            endpoints["sqs"],
+            "--region",
+            REGION,
+            "--data-dir",
+            tmp / "queue",
+        ],
+        env=dict(
+            os.environ,
+            WEENY_QUEUE_ACCESS_KEY="sqs",
+            WEENY_QUEUE_SECRET_KEY="isolated-local-fixture-secret-123456789",
+        ),
+    )
+
+    def queue_ready():
+        if proc.poll() is not None:
+            raise RuntimeError((tmp / (binary.name + ".log")).read_text())
+        try:
+            sqs.list_queues()
+            return True
+        except EndpointConnectionError:
+            return False
+
+    eventually(queue_ready)
+    queues = {
+        name: sqs.create_queue(QueueName=name)["QueueUrl"]
+        for name in ["starts", "receipts", "outcomes"]
+    }
+
+    def queue_arn(name):
+        return f"arn:aws:sqs:{REGION}:{ACCOUNT}:{name}"
+
+    def serve(service, cfg):
+        conf = tmp / (service + ".json")
+        conf.write_text(json.dumps(dict(cfg, region=REGION, account_id=ACCOUNT)))
+        binary = bin_dir / (
+            "weeny-" + {"events": "eventbridge", "scheduler": "scheduler"}[service]
+        )
+        process = launch(
+            stack,
+            tmp,
+            binary,
+            [
+                "serve",
+                "--listen",
+                endpoints[service][7:],
+                "--config",
+                conf,
+                "--data-dir",
+                tmp / service,
+            ],
+        )
+        wait_ready(endpoints[service], process, tmp / (binary.name + ".log"))
+
+    credentials = {
+        "access_key": "sqs",
+        "secret_key": "isolated-local-fixture-secret-123456789",
+    }
+    serve(
+        "events",
+        {
+            "principals": {
+                "events": {
+                    "secret_key": "isolated-local-fixture-secret-123456789",
+                    "targets": [queue_arn("outcomes")],
+                }
+            },
+            "queues": {
+                queue_arn("outcomes"): {
+                    "url": queues["outcomes"],
+                    "credentials": credentials,
+                }
+            },
+        },
+    )
+    serve(
+        "scheduler",
+        {
+            "principals": {
+                "scheduler": {
+                    "secret_key": "isolated-local-fixture-secret-123456789",
+                    "roles": [ROLE],
+                }
+            },
+            "roles": {
+                ROLE: {
+                    "credentials": credentials,
+                    "queues": {queue_arn("starts"): {"url": queues["starts"]}},
+                }
+            },
+        },
+    )
+    events.put_rule(Name="observe", EventPattern=json.dumps({"source": ["orders"]}))
+    assert (
+        events.put_targets(
+            Rule="observe", Targets=[{"Id": "proof", "Arn": queue_arn("outcomes")}]
+        )["FailedEntryCount"]
+        == 0
+    )
+    return endpoints, clients, queues, credentials
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, required=True)
@@ -96,122 +216,9 @@ def main():
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         tmp = Path(tmp)
-        endpoints = {}
-        clients = {}
-        for name in ("sqs", "events", "scheduler"):
-            endpoints[name] = f"http://127.0.0.1:{port()}"
-            clients[name] = sdk(
-                name, endpoints[name], name, "isolated-local-fixture-secret-123456789"
-            )
-        sqs, events, scheduler = (clients[k] for k in ("sqs", "events", "scheduler"))
-        binary = args.bin_dir / "weeny-queue"
-        proc = launch(
-            stack,
-            tmp,
-            binary,
-            [
-                "serve",
-                "--listen",
-                endpoints["sqs"][7:],
-                "--public-url",
-                endpoints["sqs"],
-                "--region",
-                REGION,
-                "--data-dir",
-                tmp / "queue",
-            ],
-            env=dict(
-                os.environ,
-                WEENY_QUEUE_ACCESS_KEY="sqs",
-                WEENY_QUEUE_SECRET_KEY="isolated-local-fixture-secret-123456789",
-            ),
-        )
-
-        def queue_ready():
-            if proc.poll() is not None:
-                raise RuntimeError((tmp / (binary.name + ".log")).read_text())
-            try:
-                sqs.list_queues()
-                return True
-            except EndpointConnectionError:
-                return False
-
-        eventually(queue_ready)
-        queues = {
-            name: sqs.create_queue(QueueName=name)["QueueUrl"]
-            for name in ["starts", "receipts", "outcomes"]
-        }
-
-        def queue_arn(name):
-            return f"arn:aws:sqs:{REGION}:{ACCOUNT}:{name}"
-
-        def serve(service, cfg):
-            conf = tmp / (service + ".json")
-            conf.write_text(json.dumps(dict(cfg, region=REGION, account_id=ACCOUNT)))
-            binary = args.bin_dir / (
-                "weeny-" + {"events": "eventbridge", "scheduler": "scheduler"}[service]
-            )
-            process = launch(
-                stack,
-                tmp,
-                binary,
-                [
-                    "serve",
-                    "--listen",
-                    endpoints[service][7:],
-                    "--config",
-                    conf,
-                    "--data-dir",
-                    tmp / service,
-                ],
-            )
-            wait_ready(endpoints[service], process, tmp / (binary.name + ".log"))
-
-        credentials = {
-            "access_key": "sqs",
-            "secret_key": "isolated-local-fixture-secret-123456789",
-        }
-        serve(
-            "events",
-            {
-                "principals": {
-                    "events": {
-                        "secret_key": "isolated-local-fixture-secret-123456789",
-                        "targets": [queue_arn("outcomes")],
-                    }
-                },
-                "queues": {
-                    queue_arn("outcomes"): {
-                        "url": queues["outcomes"],
-                        "credentials": credentials,
-                    }
-                },
-            },
-        )
-        serve(
-            "scheduler",
-            {
-                "principals": {
-                    "scheduler": {
-                        "secret_key": "isolated-local-fixture-secret-123456789",
-                        "roles": [ROLE],
-                    }
-                },
-                "roles": {
-                    ROLE: {
-                        "credentials": credentials,
-                        "queues": {queue_arn("starts"): {"url": queues["starts"]}},
-                    }
-                },
-            },
-        )
-        events.put_rule(Name="observe", EventPattern=json.dumps({"source": ["orders"]}))
-        assert (
-            events.put_targets(
-                Rule="observe", Targets=[{"Id": "proof", "Arn": queue_arn("outcomes")}]
-            )["FailedEntryCount"]
-            == 0
-        )
+        endpoints, clients, queues, credentials = services(stack, tmp, args.bin_dir)
+        sqs, scheduler = clients["sqs"], clients["scheduler"]
+        start_arn = f"arn:aws:sqs:{REGION}:{ACCOUNT}:starts"
         server = Server(
             tmp,
             {queues["receipts"]: dict(credentials, endpoint=endpoints["sqs"])},
@@ -240,7 +247,7 @@ def main():
             ScheduleExpression=f"at({when})",
             FlexibleTimeWindow={"Mode": "OFF"},
             Target={
-                "Arn": queue_arn("starts"),
+                "Arn": start_arn,
                 "RoleArn": ROLE,
                 "Input": json.dumps(payload),
             },

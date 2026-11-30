@@ -60,7 +60,7 @@ The one-shot consumer reads `AWS_REGION`, `START_QUEUE_URL`, `STATE_MACHINE_ARN`
 
 ## Durability and delivery
 
-The API acknowledges a start after the run and its first history event commit. State transitions, retry counters, absolute wait times and history share SQLite transactions. The server uses WAL, full synchronous commits, fullfsync where supported, a single data-directory owner, and four workers. Workers perform HTTP calls outside the database transaction. A stop fences late results. An external service may still complete a request it already received.
+The API acknowledges a start after the run and its first history event commit. State transitions, retry counters, absolute wait times and history share SQLite transactions. The server uses WAL, full synchronous commits, fullfsync where supported, a single data-directory owner, and up to four concurrent outbound calls. A dispatcher can commit results for multiple runs together and advance up to eight consecutive local transitions per selected run. HTTP starts after the dispatch transaction commits. A stop fences late results. An external service may still complete a request it already received.
 
 Before a Task sends anything it commits a dispatch record. A process death anywhere between that commit and the result commit produces `Weeny.AmbiguousTask` on recovery. A lost response, a downstream 5xx, or an unreadable success response can also produce this error. A connection failure produces `Weeny.ConnectionError`. Each application-level retry creates a new durable attempt. HTTP retries and redirects are disabled. The request timeout is eight seconds. A nonzero EventBridge failed-entry count raises `EventBridge.FailedEntry` and an ASL retry resends the entire batch. Use a stable business ID or FIFO deduplication where duplicate effects matter.
 
@@ -92,3 +92,5 @@ python tests/compare.py --check
 ```
 
 The pull request workflow runs these checks and the four-service example on Linux ARM64 and AMD64. The repository includes the lockfile and has no publication or deployment job. [Linux workflow](.github/workflows/linux.yml)
+
+The peer benchmark runs the same receipt workload on Weeny, Conductor OSS, DBOS and Temporal. It includes latency samples, before-and-after measurements and reproduction commands. [Performance results](docs/performance.md)

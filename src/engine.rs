@@ -4,7 +4,7 @@ use crate::{
     tasks::{self, Call, Outcome},
 };
 use anyhow::Result;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
@@ -17,7 +17,7 @@ fn definition(db: &Connection, r: &Run) -> Result<Value> {
         [&r.machine],
         |row| row.get(0),
     )?;
-    Ok(serde_json::from_str::<Value>(&raw)?["States"][&r.state].clone())
+    Ok(serde_json::from_str(&raw)?)
 }
 fn exit_state(
     db: &Connection,
@@ -256,78 +256,125 @@ fn tick(db: &Connection, r: &mut Run, s: &Value, region: &str) -> Result<Option<
     exit_state(db, r, s, data, next)?;
     Ok(None)
 }
-fn claim(app: &App) -> Result<Option<Option<Call>>> {
-    let mut db = app.db.lock().unwrap();
-    let tx = db.transaction()?;
-    let arn:Option<String>=tx.query_row("SELECT arn FROM runs WHERE phase IN ('ready','waiting','retry','uncertain') AND due<=? ORDER BY due, rowid LIMIT 1",[now()],|r|r.get(0)).optional()?;
-    let Some(arn) = arn else { return Ok(None) };
-    let mut r = Run::load(&tx, &arn)?.unwrap();
-    let s = definition(&tx, &r)?;
-    let call = match tick(&tx, &mut r, &s, &app.cfg.region) {
-        Err(e) if e.is::<crate::store::HistoryLimit>() => {
-            fail(&tx, &mut r, "States.HistoryLimitExceeded", &e.to_string())?;
-            None
+// Cap local work so loops regularly release the database to SDK requests and other runs.
+const LOCAL_STEPS: usize = 8;
+const OUTBOUND_LIMIT: usize = 4;
+
+fn advance(db: &Connection, arn: &str, region: &str) -> Result<Option<Call>> {
+    let mut r = Run::load(db, arn)?.unwrap();
+    let machine = definition(db, &r)?;
+    let mut dispatch = None;
+    for _ in 0..LOCAL_STEPS {
+        let state = &machine["States"][&r.state];
+        match tick(db, &mut r, state, region) {
+            Err(e) if e.is::<crate::store::HistoryLimit>() => {
+                fail(db, &mut r, "States.HistoryLimitExceeded", &e.to_string())?;
+            }
+            result => dispatch = result?,
         }
-        result => result?,
-    };
-    r.save(&tx)?;
-    tx.commit()?;
-    Ok(Some(call))
+        if dispatch.is_some() || r.phase != "ready" {
+            break;
+        }
+    }
+    r.save(db)?;
+    Ok(dispatch)
 }
-fn complete(app: &App, call: &Call, outcome: Outcome) -> Result<()> {
-    let mut db = app.db.lock().unwrap();
-    let tx = db.transaction()?;
-    let mut r = Run::load(&tx, &call.execution)?.unwrap();
+
+fn complete(db: &Connection, call: &Call, outcome: Outcome) -> Result<()> {
+    let mut r = Run::load(db, &call.execution)?.unwrap();
     if r.phase != "inflight" || r.last != call.claim {
         return Ok(());
     }
-    if !r.expired(&tx)? {
-        match apply_outcome(&tx, &mut r, outcome) {
+    if !r.expired(db)? {
+        match apply_outcome(db, &mut r, outcome) {
             Err(e) if e.is::<crate::store::HistoryLimit>() => {
-                fail(&tx, &mut r, "States.HistoryLimitExceeded", &e.to_string())?
+                fail(db, &mut r, "States.HistoryLimitExceeded", &e.to_string())?
             }
             result => result?,
         }
     }
-    r.save(&tx)?;
+    r.save(db)
+}
+
+fn dispatch_round(
+    app: &App,
+    finished: Vec<(Call, Outcome)>,
+    slots: usize,
+) -> Result<(Vec<Call>, bool)> {
+    let mut db = app.db.lock().unwrap();
+    let tx = db.transaction()?;
+    for (call, outcome) in finished {
+        complete(&tx, &call, outcome)?;
+    }
+    let ids = tx
+        .prepare_cached(
+            "SELECT arn FROM runs WHERE phase IN ('ready','waiting','retry','uncertain')
+        AND due<=? ORDER BY due,rowid LIMIT ?",
+        )?
+        .query_map((now(), slots), |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let progressed = !ids.is_empty();
+    let mut calls = Vec::new();
+    for arn in ids {
+        if let Some(call) = advance(&tx, &arn, &app.cfg.region)? {
+            calls.push(call);
+        }
+    }
+    // Every dispatch marker and its history must be durable before HTTP can start.
     tx.commit()?;
-    Ok(())
+    Ok((calls, progressed))
 }
 fn apply_outcome(db: &Connection, r: &mut Run, outcome: Outcome) -> Result<()> {
-    let s = definition(db, r)?;
+    let machine = definition(db, r)?;
+    let s = &machine["States"][&r.state];
     match outcome {
-        Err((e, c)) => handle_failure(db, r, &s, e, c)?,
+        Err((e, c)) => handle_failure(db, r, s, e, c)?,
         Ok(v) if v.to_string().len() > 262144 => {
-            expression_error(db, r, &s, asl::PayloadLimit.into())?
+            expression_error(db, r, s, asl::PayloadLimit.into())?
         }
         Ok(v) => {
-            let (rt, op) = resource_names(&s);
+            let (rt, op) = resource_names(s);
             let mut detail = io("output", &v.to_string());
             detail["resourceType"] = json!(rt);
             detail["resource"] = json!(op);
             r.event(db, "TaskSucceeded", "taskSucceededEventDetails", detail)?;
-            let data = asl::parameters(&s, &v, &context(r), "ResultSelector")
+            let data = asl::parameters(s, &v, &context(r), "ResultSelector")
                 .and_then(|v| asl::merge(serde_json::from_str(&r.data)?, v, s.get("ResultPath")))
                 .and_then(|v| asl::select(&v, s.get("OutputPath")));
             match data {
-                Ok(data) => exit_state(db, r, &s, data, s["Next"].as_str())?,
-                Err(e) => expression_error(db, r, &s, e)?,
+                Ok(data) => exit_state(db, r, s, data, s["Next"].as_str())?,
+                Err(e) => expression_error(db, r, s, e)?,
             }
         }
     }
     Ok(())
 }
 pub async fn worker(app: Arc<App>) -> Result<()> {
+    let mut jobs = tokio::task::JoinSet::new();
+    let mut finished = Vec::new();
     loop {
-        match claim(&app)? {
-            Some(Some(call)) => {
-                let result = tasks::send(&app, &call).await;
-                complete(&app, &call, result)?;
+        while let Some(result) = jobs.try_join_next() {
+            finished.push(result?);
+        }
+        let slots = OUTBOUND_LIMIT - jobs.len();
+        if slots > 0 {
+            let (calls, progressed) = dispatch_round(&app, std::mem::take(&mut finished), slots)?;
+            for call in calls {
+                let app = app.clone();
+                jobs.spawn(async move {
+                    let outcome = tasks::send(&app, &call).await;
+                    (call, outcome)
+                });
             }
-            Some(None) => tokio::task::yield_now().await,
-            None => {
-                tokio::select! {_=app.notify.notified()=>{},_=tokio::time::sleep(Duration::from_millis(25))=>{}}
+            if progressed && jobs.len() < OUTBOUND_LIMIT {
+                tokio::task::yield_now().await;
+                continue;
             }
+        }
+        tokio::select! {
+            Some(result) = jobs.join_next(), if !jobs.is_empty() => finished.push(result?),
+            _ = app.notify.notified(), if jobs.len() < OUTBOUND_LIMIT => {},
+            _ = tokio::time::sleep(Duration::from_millis(25)), if jobs.len() < OUTBOUND_LIMIT => {},
         }
     }
 }
