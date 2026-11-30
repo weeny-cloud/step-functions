@@ -1,0 +1,174 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "sfn-create-state-machine-rejects-unknown-aws-sdk-operation",
+  "scenario": "create-state-machine-rejects-unknown-aws-sdk-operation",
+  "task": "CreateStateMachine refuses a definition whose Task state names an aws-sdk integration for a recognized service with an action that service's API does not have, with InvalidDefinition and a message naming the resource ARN and its location in the definition.",
+  "metadata": {
+    "source": "simparityprobe",
+    "service": "sfn",
+    "capture_region": "us-west-2",
+    "smithy_model": "present",
+    "smithy_namespace": "com.amazonaws.sfn"
+  },
+  "tags": [
+    "axis:rejection",
+    "cap:c1",
+    "concern:negative-classes",
+    "plane:control"
+  ],
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    },
+    {
+      "name": "sm_name",
+      "kind": "generated",
+      "generator": "name",
+      "prefix": "sim2real-probe-sfn-unk-op-",
+      "suffix_length": 8
+    },
+    {
+      "name": "role_name",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.RoleName"
+      }
+    },
+    {
+      "name": "role_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.Arn"
+      }
+    }
+  ],
+  "phases": [
+    {
+      "name": "setup",
+      "kind": "script"
+    },
+    {
+      "name": "task",
+      "kind": "script"
+    },
+    {
+      "name": "teardown",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "setup",
+      "service": "iam",
+      "operation": "CreateRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "CreateRole",
+          "Version": "2010-05-08",
+          "RoleName": "sim2real-probe-sfn-exec-{{$generated_uuid}}",
+          "AssumeRolePolicyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"Service\": \"states.amazonaws.com\"}, \"Action\": \"sts:AssumeRole\"}]}",
+          "Description": "sim2real-probe sfn wire fixture execution role"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "task",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "delay_before": 10.0,
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "{{sm_name}}",
+          "definition": "{\"StartAt\": \"StateName\", \"States\": {\"StateName\": {\"Type\": \"Task\", \"Resource\": \"arn:aws:states:::aws-sdk:sqs:noSuchOperation\", \"End\": true}}}",
+          "roleArn": "{{role_arn}}",
+          "type": "STANDARD"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#InvalidDefinition",
+          "message": "Invalid State Machine Definition: 'SCHEMA_VALIDATION_FAILED: The resource provided arn:aws:states:::aws-sdk:sqs:noSuchOperation is not recognized. The value is not a valid resource ARN, or the resource is not available in this region. at /States/StateName/Resource'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 3,
+      "phase": "teardown",
+      "service": "iam",
+      "operation": "DeleteRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "DeleteRole",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only"
+      }
+    }
+  ]
+}

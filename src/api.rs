@@ -1,0 +1,530 @@
+use crate::{
+    App, Config, asl, auth, catalog,
+    store::{Run, io, new_id, now, seconds},
+};
+use anyhow::{Result, anyhow, bail};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+use hmac::{Hmac, Mac};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use sha2::Sha256;
+use std::sync::{Arc, atomic::Ordering};
+use uuid::Uuid;
+
+#[derive(Debug)]
+pub(crate) struct ApiError(pub String, pub String);
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.1)
+    }
+}
+impl std::error::Error for ApiError {}
+pub(crate) fn err(code: impl Into<String>, message: impl Into<String>) -> anyhow::Error {
+    anyhow!(ApiError(code.into(), message.into()))
+}
+pub(crate) fn invalid(m: &str) -> anyhow::Error {
+    err("ValidationException", m)
+}
+pub(crate) fn string<'a>(p: &'a Value, k: &str) -> Result<&'a str> {
+    asl::string(p, k).map_err(|e| invalid(&e.to_string()))
+}
+pub(crate) fn name(s: &str) -> Result<()> {
+    if s.is_empty()
+        || s.chars().count() > 80
+        || s.chars().any(|c| {
+            c.is_control() || c.is_whitespace() || "<>[]{}?*\u{22}#%\\^|~\u{60}$&,;:/".contains(c)
+        })
+    {
+        bail!(err("InvalidName", "invalid resource name"))
+    }
+    Ok(())
+}
+pub(crate) fn arn<'a>(cfg: &Config, p: &'a Value, k: &str, kind: &str) -> Result<&'a str> {
+    let a = string(p, k)?;
+    let prefix = format!("arn:aws:states:{}:{}:{kind}:", cfg.region, cfg.account_id);
+    let pieces: Vec<_> = a.strip_prefix(&prefix).unwrap_or("").split(':').collect();
+    if pieces.len() != if kind == "execution" { 2 } else { 1 }
+        || pieces.iter().any(|s| name(s).is_err())
+    {
+        bail!(err("InvalidArn", format!("Invalid Arn: '{a}'")))
+    }
+    Ok(a)
+}
+pub(crate) fn fields(p: &Value, allowed: &[&str]) -> Result<()> {
+    if !p
+        .as_object()
+        .is_some_and(|o| o.keys().all(|k| allowed.contains(&k.as_str())))
+    {
+        bail!(invalid("unsupported or invalid request fields"))
+    }
+    Ok(())
+}
+pub(crate) fn machine(db: &Connection, arn: &str) -> Result<(String, i64)> {
+    db.query_row(
+        "SELECT definition, coalesce(created_override,created) FROM machines LEFT JOIN machine_heads ON machine=arn WHERE arn=? AND coalesce(deleted,0)=0",
+        [arn],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()?
+    .ok_or_else(|| {
+        err(
+            "StateMachineDoesNotExist",
+            format!("State Machine Does Not Exist: '{arn}'"),
+        )
+    })
+}
+fn cursor_mac(cfg: &Config, arn: &str, reverse: bool, include: bool, data: &str) -> Hmac<Sha256> {
+    let mut mac = Hmac::new_from_slice(cfg.secret_key.as_bytes()).unwrap();
+    mac.update(format!("history/{arn}/{reverse}/{include}/{data}").as_bytes());
+    mac
+}
+fn history(cfg: &Config, db: &Connection, r: &Run, p: &Value) -> Result<Value> {
+    fields(
+        p,
+        &[
+            "executionArn",
+            "maxResults",
+            "reverseOrder",
+            "includeExecutionData",
+            "nextToken",
+        ],
+    )?;
+    let flag = |k: &str, default| {
+        p.get(k).map_or(Ok(default), |v| {
+            v.as_bool().ok_or_else(|| invalid("expected boolean"))
+        })
+    };
+    let reverse = flag("reverseOrder", false)?;
+    let include = flag("includeExecutionData", true)?;
+    let limit = match p.get("maxResults") {
+        None => 100,
+        Some(v) => match v.as_u64() {
+            Some(0) => 100,
+            Some(n @ 1..=1000) => n,
+            _ if v.is_i64() || v.is_u64() => {
+                let bound = if v.as_i64().is_some_and(|n| n < 0) {
+                    "greater than or equal to 0"
+                } else {
+                    "less than or equal to 1000"
+                };
+                bail!(invalid(&format!(
+                    "1 validation error detected: Value '{v}' at 'maxResults' failed to satisfy constraint: Member must have value {bound}"
+                )))
+            }
+            _ => bail!(invalid("maxResults must be an integer")),
+        },
+    };
+    let bad = || err("InvalidToken", "invalid or expired history token");
+    let (after, expires) = if let Some(token) = p.get("nextToken") {
+        let (data, sig) = token
+            .as_str()
+            .and_then(|s| s.split_once('.'))
+            .ok_or_else(bad)?;
+        let (id, expiry) = data.split_once('/').ok_or_else(bad)?;
+        let expires: i64 = expiry.parse().map_err(|_| bad())?;
+        if expires < now()
+            || cursor_mac(cfg, &r.arn, reverse, include, data)
+                .verify_slice(&hex::decode(sig).map_err(|_| bad())?)
+                .is_err()
+        {
+            bail!(bad())
+        }
+        (id.parse::<i64>().map_err(|_| bad())?, expires)
+    } else {
+        (if reverse { i64::MAX } else { 0 }, now() + 86400000)
+    };
+    let sql = if reverse {
+        "SELECT event FROM history WHERE arn=? AND id<? ORDER BY id DESC LIMIT ?"
+    } else {
+        "SELECT event FROM history WHERE arn=? AND id>? ORDER BY id LIMIT ?"
+    };
+    let mut stmt = db.prepare(sql)?;
+    let mut events = Vec::new();
+    let mut bytes = 0usize;
+    let mut more = false;
+    for raw in stmt.query_map(params![r.arn, after, limit + 1], |r| r.get::<_, String>(0))? {
+        let raw = raw?;
+        if !events.is_empty() && (events.len() >= limit as usize || bytes + raw.len() > 1024 * 1024)
+        {
+            more = true;
+            break;
+        }
+        bytes += raw.len();
+        let mut e: Value = serde_json::from_str(&raw)?;
+        if !include {
+            for detail in e
+                .as_object_mut()
+                .unwrap()
+                .values_mut()
+                .filter_map(Value::as_object_mut)
+            {
+                for k in [
+                    "input",
+                    "inputDetails",
+                    "output",
+                    "outputDetails",
+                    "parameters",
+                ] {
+                    detail.remove(k);
+                }
+            }
+        }
+        events.push(e);
+    }
+    let mut response = json!({});
+    if more {
+        let data = format!("{}/{expires}", events.last().unwrap()["id"]);
+        response["nextToken"] = json!(format!(
+            "{data}.{}",
+            hex::encode(
+                cursor_mac(cfg, &r.arn, reverse, include, &data)
+                    .finalize()
+                    .into_bytes()
+            )
+        ));
+    }
+    response["events"] = Value::Array(events);
+    Ok(response)
+}
+pub(crate) fn apply(cfg: &Config, tx: &Connection, op: &str, p: &Value) -> Result<Value> {
+    let result = match op {
+        "CreateStateMachine" => {
+            fields(
+                p,
+                &[
+                    "name",
+                    "definition",
+                    "roleArn",
+                    "type",
+                    "publish",
+                    "versionDescription",
+                ],
+            )?;
+            let n = string(p, "name")?;
+            name(n)?;
+            if p.get("type").is_some_and(|v| v != "STANDARD") {
+                bail!(err(
+                    "StateMachineTypeNotSupported",
+                    "only STANDARD is supported"
+                ))
+            }
+            let role = string(p, "roleArn")?;
+            if role != cfg.role_arn {
+                bail!(err("AccessDeniedException", "role is not bound"))
+            }
+            let raw = string(p, "definition")?;
+            catalog::definition(raw)?;
+            let a = format!(
+                "arn:aws:states:{}:{}:stateMachine:{n}",
+                cfg.region, cfg.account_id
+            );
+            let date = catalog::create(cfg, tx, &a, raw)?;
+            let mut result = json!({"stateMachineArn":a,"creationDate":seconds(date)});
+            if let Some(version) = catalog::publish_created(tx, &a, raw, p)? {
+                result["stateMachineVersionArn"] = json!(version);
+            }
+            result
+        }
+        "DescribeStateMachine" => {
+            fields(p, &["stateMachineArn", "includedData"])?;
+            let requested = string(p, "stateMachineArn")?;
+            let target = catalog::resolve(cfg, tx, requested, false)?;
+            let a = &target.machine;
+            let (raw, date) = (&target.definition, target.created);
+            let mut response = json!({"stateMachineArn":requested,"name":a.rsplit(':').next(),"definition":raw,"roleArn":cfg.role_arn,"type":"STANDARD","status":"ACTIVE","creationDate":seconds(date),"loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},"encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
+            if let Some(revision) = target.revision {
+                response["revisionId"] = json!(revision);
+            }
+            match p.get("includedData") {
+                Some(v) if v == "METADATA_ONLY" => {
+                    response.as_object_mut().unwrap().remove("definition");
+                }
+                Some(v) if v != "ALL_DATA" => bail!(invalid("invalid includedData")),
+                _ => {}
+            }
+            response
+        }
+        "StartExecution" => {
+            fields(p, &["stateMachineArn", "name", "input"])?;
+            let target = catalog::resolve(cfg, tx, string(p, "stateMachineArn")?, true)?;
+            let a = target.machine.as_str();
+            let raw = &target.definition;
+            let n = match p.get("name") {
+                None => new_id().to_string(),
+                Some(_) => string(p, "name")?.into(),
+            };
+            name(&n)?;
+            let input = match p.get("input") {
+                None => "{}",
+                Some(_) => string(p, "input")?,
+            };
+            if input.len() > 262144 || serde_json::from_str::<Value>(input).is_err() {
+                bail!(err("InvalidExecutionInput", "expected JSON up to 256 KiB"))
+            }
+            let execution = format!("{}:{n}", a.replacen(":stateMachine:", ":execution:", 1));
+            let mut date = now();
+            let old = Run::load(tx, &execution)?;
+            if let Some(old) = old.filter(|r| r.stop.is_none_or(|t| t > date - 90 * 86400000i64)) {
+                if old.status != "RUNNING" || old.input != input {
+                    bail!(err(
+                        "ExecutionAlreadyExists",
+                        format!("Execution Already Exists: '{execution}'")
+                    ))
+                }
+                date = old.start;
+            } else {
+                crate::fanout::delete_descendants(tx, &execution)?;
+                tx.execute("DELETE FROM runs WHERE arn=?", [&execution])?;
+                let def: Value = serde_json::from_str(raw)?;
+                let mut r = Run {
+                    arn: execution.clone(),
+                    machine: a.into(),
+                    name: n,
+                    input: input.into(),
+                    state: asl::string(&def, "StartAt")?.into(),
+                    data: input.into(),
+                    status: "RUNNING".into(),
+                    start: date,
+                    stop: None,
+                    error: None,
+                    cause: None,
+                    phase: "ready".into(),
+                    due: date,
+                    retries: vec![],
+                    last: 0,
+                    revision: target.revision,
+                    version: target.version,
+                    alias: target.alias,
+                    redrive_count: 0,
+                    redrive_date: None,
+                    callback: None,
+                    task_deadline: None,
+                    branch: None,
+                    fanout: None,
+                };
+                r.save(tx)?;
+                let mut body = io("input", input);
+                body["roleArn"] = json!(cfg.role_arn);
+                r.event(tx, "ExecutionStarted", "executionStartedEventDetails", body)?;
+                r.save(tx)?;
+            }
+            json!({"executionArn":execution,"startDate":seconds(date)})
+        }
+        "GetExecutionHistory" | "DescribeExecution" | "StopExecution" => {
+            let a = arn(cfg, p, "executionArn", "execution")?;
+            let mut r = Run::load(tx, a)?.ok_or_else(|| {
+                err(
+                    "ExecutionDoesNotExist",
+                    format!("Execution Does Not Exist: '{a}'"),
+                )
+            })?;
+            match op {
+                "StopExecution" => {
+                    fields(p, &["executionArn", "error", "cause"])?;
+                    for (k, max) in [("error", 256), ("cause", 32768)] {
+                        if p.get(k).is_some() && string(p, k)?.chars().count() > max {
+                            bail!(invalid("stop detail too long"))
+                        }
+                    }
+                    if r.stop.is_none() {
+                        crate::fanout::cancel(tx, &r.arn)?;
+                        r.close(
+                            tx,
+                            "ABORTED",
+                            p["error"].as_str().map(String::from),
+                            p["cause"].as_str().map(String::from),
+                        )?;
+                        r.save(tx)?;
+                    }
+                    json!({"stopDate":seconds(r.stop.unwrap())})
+                }
+                "GetExecutionHistory" => history(cfg, tx, &r, p)?,
+                _ => {
+                    fields(p, &["executionArn"])?;
+                    let mut v = json!({"executionArn":a,"stateMachineArn":r.machine,"name":r.name,"status":r.status,"startDate":seconds(r.start),"input":r.input,"inputDetails":{"included":true},"redriveCount":r.redrive_count});
+                    if let Some(a) = &r.version {
+                        v["stateMachineVersionArn"] = json!(a);
+                    }
+                    if let Some(a) = &r.alias {
+                        v["stateMachineAliasArn"] = json!(a);
+                    }
+                    if let Some(t) = r.redrive_date {
+                        v["redriveDate"] = json!(seconds(t));
+                    }
+                    if let Some(reason) = crate::lifecycle::not_redrivable(&r) {
+                        v["redriveStatus"] = json!("NOT_REDRIVABLE");
+                        v["redriveStatusReason"] = json!(reason);
+                    } else {
+                        v["redriveStatus"] = json!("REDRIVABLE");
+                    }
+                    if let Some(t) = r.stop {
+                        v["stopDate"] = json!(seconds(t));
+                    }
+                    if r.status == "SUCCEEDED" {
+                        v["output"] = json!(r.data);
+                        v["outputDetails"] = json!({"included":true});
+                    }
+                    if matches!(r.status.as_str(), "FAILED" | "ABORTED" | "TIMED_OUT") {
+                        if let Some(e) = r.error {
+                            v["error"] = json!(e)
+                        }
+                        if let Some(c) = r.cause {
+                            v["cause"] = json!(c)
+                        }
+                    }
+                    v
+                }
+            }
+        }
+        "RedriveExecution" => crate::lifecycle::redrive(cfg, tx, p)?,
+        "SendTaskSuccess" | "SendTaskFailure" | "SendTaskHeartbeat" => {
+            crate::lifecycle::callback(tx, op, p)?
+        }
+        _ => catalog::apply(cfg, tx, op, p)?,
+    };
+    Ok(result)
+}
+fn writes(op: &str) -> bool {
+    matches!(
+        op,
+        "CreateStateMachine"
+            | "UpdateStateMachine"
+            | "DeleteStateMachine"
+            | "StartExecution"
+            | "StopExecution"
+            | "RedriveExecution"
+            | "PublishStateMachineVersion"
+            | "DeleteStateMachineVersion"
+            | "CreateStateMachineAlias"
+            | "UpdateStateMachineAlias"
+            | "DeleteStateMachineAlias"
+            | "SendTaskSuccess"
+            | "SendTaskFailure"
+            | "SendTaskHeartbeat"
+    )
+}
+
+async fn dispatch(app: &App, op: &str, p: Value) -> Result<Value> {
+    let unavailable = || {
+        err(
+            "ServiceUnavailable",
+            "workflow leader with quorum is unavailable",
+        )
+    };
+    let mutating = writes(op);
+    let result = if let Some(cluster) = &app.cluster {
+        if cluster.term().is_none() {
+            return Err(unavailable());
+        }
+        if mutating {
+            let answer = tokio::time::timeout(
+                std::time::Duration::from_secs(4),
+                cluster.submit(crate::cluster::Action::Api {
+                    operation: op.to_owned(),
+                    payload: p,
+                }),
+            )
+            .await
+            .map_err(|_| unavailable())?
+            .map_err(|e| {
+                eprintln!("workflow write unavailable: {e:#}");
+                unavailable()
+            })?;
+            match answer {
+                crate::cluster::Answer::Api(value) => value,
+                crate::cluster::Answer::Rejected(code, message) => return Err(err(code, message)),
+                _ => return Err(unavailable()),
+            }
+        } else {
+            if !cluster.ready().await {
+                return Err(unavailable());
+            }
+            apply(&app.cfg, &app.db.lock().unwrap(), op, &p)?
+        }
+    } else {
+        let mut db = app.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let value = apply(&app.cfg, &tx, op, &p)?;
+        tx.commit()?;
+        value
+    };
+    if mutating {
+        app.notify.notify_one();
+    }
+    Ok(result)
+}
+pub async fn request(
+    State(app): State<Arc<App>>,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    app.requests.fetch_add(1, Ordering::Relaxed);
+    let result = async {
+        if auth::verify(&Method::POST, &uri, &headers, &body, &app.cfg.region, |k| {
+            (k == app.cfg.access_key).then_some(app.cfg.secret_key.as_str())
+        })
+        .is_none()
+        {
+            bail!(err(
+                "InvalidSignatureException",
+                "invalid request signature"
+            ))
+        }
+        let op = headers
+            .get("x-amz-target")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("AWSStepFunctions."))
+            .ok_or_else(|| invalid("invalid X-Amz-Target"))?;
+        dispatch(
+            &app,
+            op,
+            serde_json::from_slice(&body).map_err(|_| invalid("invalid JSON"))?,
+        )
+        .await
+    }
+    .await;
+    if result.is_err() {
+        app.request_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    let (status, v) = match result {
+        Ok(v) => (StatusCode::OK, v),
+        Err(e) => match e.downcast_ref::<ApiError>() {
+            Some(ApiError(code, message)) => (
+                if matches!(
+                    code.as_str(),
+                    "InvalidSignatureException" | "AccessDeniedException"
+                ) {
+                    StatusCode::FORBIDDEN
+                } else if code == "ServiceUnavailable" {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::BAD_REQUEST
+                },
+                json!({"__type":code,"message":message}),
+            ),
+            None => {
+                eprintln!("storage error: {e:#}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"__type":"InternalFailure","message":"storage operation failed"}),
+                )
+            }
+        },
+    };
+    (
+        status,
+        [
+            ("content-type", "application/x-amz-json-1.0"),
+            ("x-amzn-requestid", &Uuid::new_v4().to_string()),
+        ],
+        Json(v),
+    )
+        .into_response()
+}

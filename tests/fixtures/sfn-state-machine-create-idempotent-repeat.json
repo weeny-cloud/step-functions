@@ -1,0 +1,436 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "sfn-state-machine-create-idempotent-repeat",
+  "scenario": "state-machine-create-idempotent-repeat",
+  "task": "Create a state machine, then repeat CreateStateMachine with the identical request: it is idempotent and must return the ORIGINAL arn and creationDate, also when the default type is restated explicitly. A repeat with a changed definition is a conflict, and the stored definition is untouched by it.",
+  "metadata": {
+    "source": "recorded",
+    "service": "sfn",
+    "capture_region": "us-west-2",
+    "smithy_model": "present",
+    "smithy_namespace": "com.amazonaws.sfn"
+  },
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    },
+    {
+      "name": "sm_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "task",
+        "step": 2,
+        "path": "$.stateMachineArn"
+      }
+    },
+    {
+      "name": "sm_name",
+      "kind": "minted",
+      "origin": {
+        "phase": "task",
+        "step": 2,
+        "path": "$.stateMachineArn"
+      },
+      "transform": {
+        "op": "after_last",
+        "sep": ":"
+      }
+    },
+    {
+      "name": "sm_created",
+      "kind": "minted",
+      "origin": {
+        "phase": "task",
+        "step": 2,
+        "path": "$.creationDate"
+      }
+    },
+    {
+      "name": "role_name",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.RoleName"
+      }
+    },
+    {
+      "name": "role_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.Arn"
+      }
+    }
+  ],
+  "phases": [
+    {
+      "name": "setup",
+      "kind": "script"
+    },
+    {
+      "name": "task",
+      "kind": "script"
+    },
+    {
+      "name": "teardown",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "setup",
+      "service": "iam",
+      "operation": "CreateRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "CreateRole",
+          "Version": "2010-05-08",
+          "RoleName": "sim2real-probe-sfn-exec-{{$generated_uuid}}",
+          "AssumeRolePolicyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"Service\": \"states.amazonaws.com\"}, \"Action\": \"sts:AssumeRole\"}]}",
+          "Description": "sim2real-probe sfn wire fixture execution role"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    },
+    {
+      "index": 2,
+      "phase": "task",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "sim2real-probe-sfn-idem-{{$generated_uuid}}",
+          "definition": "{\"StartAt\": \"P\", \"States\": {\"P\": {\"Type\": \"Pass\", \"End\": true}}}",
+          "roleArn": "{{role_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "creationDate": 1791779382.13,
+          "stateMachineArn": "<shaped-not-asserted>"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.stateMachineArn",
+            "policy": "shape:regex:^arn:aws:states:[a-z0-9-]+:[0-9]{12}:stateMachine:sim2real-probe-sfn-idem-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          },
+          {
+            "path": "$.creationDate",
+            "policy": "type"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "delay_before": 10.0
+    },
+    {
+      "index": 3,
+      "phase": "task",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "{{sm_name}}",
+          "definition": "{\"StartAt\": \"P\", \"States\": {\"P\": {\"Type\": \"Pass\", \"End\": true}}}",
+          "roleArn": "{{role_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "creationDate": "{{sm_created}}",
+          "stateMachineArn": "{{sm_arn}}"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.creationDate",
+            "policy": "shape:json-document"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      }
+    },
+    {
+      "index": 4,
+      "phase": "task",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "{{sm_name}}",
+          "definition": "{\"StartAt\": \"P\", \"States\": {\"P\": {\"Type\": \"Pass\", \"End\": true}}}",
+          "roleArn": "{{role_arn}}",
+          "type": "STANDARD"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "creationDate": "{{sm_created}}",
+          "stateMachineArn": "{{sm_arn}}"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.creationDate",
+            "policy": "shape:json-document"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      }
+    },
+    {
+      "index": 5,
+      "phase": "task",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "{{sm_name}}",
+          "definition": "{\"StartAt\": \"P\", \"States\": {\"P\": {\"Type\": \"Pass\", \"Result\": \"changed\", \"End\": true}}}",
+          "roleArn": "{{role_arn}}"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#StateMachineAlreadyExists",
+          "message": "State Machine Already Exists: '{{sm_arn}}'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 6,
+      "phase": "task",
+      "service": "states",
+      "operation": "DescribeStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "creationDate": "{{sm_created}}",
+          "definition": "{\"StartAt\": \"P\", \"States\": {\"P\": {\"Type\": \"Pass\", \"End\": true}}}",
+          "encryptionConfiguration": {
+            "__type": "com.amazonaws.swf.base.model#EncryptionConfiguration",
+            "type": "AWS_OWNED_KEY"
+          },
+          "loggingConfiguration": {
+            "__type": "com.amazonaws.swf.base.model#LoggingConfiguration",
+            "includeExecutionData": false,
+            "level": "OFF"
+          },
+          "name": "{{sm_name}}",
+          "roleArn": "{{role_arn}}",
+          "stateMachineArn": "{{sm_arn}}",
+          "status": "ACTIVE",
+          "tracingConfiguration": {
+            "__type": "com.amazonaws.swf.base.model#TracingConfiguration",
+            "enabled": false
+          },
+          "type": "STANDARD"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$.creationDate",
+            "policy": "shape:json-document"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      }
+    },
+    {
+      "index": 7,
+      "phase": "teardown",
+      "service": "states",
+      "operation": "DeleteStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DeleteStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only"
+      }
+    },
+    {
+      "index": 8,
+      "phase": "teardown",
+      "service": "iam",
+      "operation": "DeleteRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "DeleteRole",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    }
+  ],
+  "tags": [
+    "axis:happy-path",
+    "cap:c1",
+    "plane:control"
+  ]
+}

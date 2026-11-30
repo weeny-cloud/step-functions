@@ -1,0 +1,36 @@
+[
+  {
+    "workload": "receipt-wait-1",
+    "completed": 200,
+    "concurrency": 16,
+    "seconds": 16.604,
+    "executions_per_second": 12.05,
+    "start_ms": {
+      "p50": 24.95,
+      "p95": 64.62,
+      "p99": 78.86
+    },
+    "observed_completion_ms": {
+      "p50": 1248.26,
+      "p95": 1654.91,
+      "p99": 1781.47
+    }
+  },
+  {
+    "workload": "receipt-wait-0",
+    "completed": 200,
+    "concurrency": 16,
+    "seconds": 11.432,
+    "executions_per_second": 17.49,
+    "start_ms": {
+      "p50": 37.57,
+      "p95": 74.23,
+      "p99": 89.12
+    },
+    "observed_completion_ms": {
+      "p50": 902.67,
+      "p95": 1044.85,
+      "p99": 1072.95
+    }
+  }
+]

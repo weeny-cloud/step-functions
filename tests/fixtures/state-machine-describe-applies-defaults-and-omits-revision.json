@@ -1,0 +1,303 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "sfn-state-machine-describe-applies-defaults-and-omits-revision",
+  "scenario": "state-machine-describe-applies-defaults-and-omits-revision",
+  "task": "DescribeStateMachine on a machine created with only name, definition and role returns the definition byte-for-byte (Choice rules intact), status ACTIVE, the defaults type STANDARD, logging OFF without execution data, tracing disabled and an AWS_OWNED_KEY encryption configuration, and carries no revisionId, label or description.",
+  "metadata": {
+    "source": "behavioral-conversion",
+    "service": "sfn",
+    "capture_region": "us-west-2"
+  },
+  "tags": [
+    "axis:happy-path",
+    "cap:c1",
+    "concern:representation",
+    "plane:control"
+  ],
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    },
+    {
+      "name": "name",
+      "kind": "input",
+      "pinned": "sim2real-probe-sfn-defaults-b686db90"
+    },
+    {
+      "name": "sm_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 2,
+        "path": "$.stateMachineArn"
+      }
+    },
+    {
+      "name": "sm_created",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 2,
+        "path": "$.creationDate"
+      },
+      "uses": [
+        {
+          "phase": "task",
+          "step": 3,
+          "path": "$.body.creationDate"
+        }
+      ]
+    },
+    {
+      "name": "role_name",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.RoleName"
+      }
+    },
+    {
+      "name": "role_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.Arn"
+      },
+      "uses": [
+        {
+          "phase": "task",
+          "step": 3,
+          "path": "$.body.roleArn"
+        }
+      ]
+    }
+  ],
+  "phases": [
+    {
+      "name": "setup",
+      "kind": "script"
+    },
+    {
+      "name": "task",
+      "kind": "script"
+    },
+    {
+      "name": "teardown",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "setup",
+      "service": "iam",
+      "operation": "CreateRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "CreateRole",
+          "Version": "2010-05-08",
+          "RoleName": "sim2real-probe-sfn-defaults-{{$generated_uuid}}",
+          "AssumeRolePolicyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"Service\": \"states.amazonaws.com\"}, \"Action\": \"sts:AssumeRole\"}]}",
+          "Description": "sim2real-probe sfn wire fixture execution role"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    },
+    {
+      "index": 2,
+      "phase": "setup",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "{{name}}",
+          "definition": "{\"Comment\": \"reconciliation task orchestration\", \"StartAt\": \"Normalize\", \"States\": {\"Normalize\": {\"Type\": \"Pass\", \"Parameters\": {\"taskId.$\": \"$.taskId\", \"status\": \"NORMALIZED\"}, \"ResultPath\": \"$.detail\", \"Next\": \"CheckResult\"}, \"CheckResult\": {\"Type\": \"Choice\", \"Choices\": [{\"Variable\": \"$.taskId\", \"StringEquals\": \"ok\", \"Next\": \"TaskSucceeded\"}], \"Default\": \"TaskFailed\"}, \"TaskSucceeded\": {\"Type\": \"Succeed\"}, \"TaskFailed\": {\"Type\": \"Fail\", \"Error\": \"TaskProcessingFailed\", \"Cause\": \"task processing did not complete successfully\"}}}",
+          "roleArn": "{{role_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      },
+      "delay_before": 10.0
+    },
+    {
+      "index": 3,
+      "phase": "task",
+      "service": "states",
+      "operation": "DescribeStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "creationDate": "{{sm_created}}",
+          "definition": "{\"Comment\": \"reconciliation task orchestration\", \"StartAt\": \"Normalize\", \"States\": {\"Normalize\": {\"Type\": \"Pass\", \"Parameters\": {\"taskId.$\": \"$.taskId\", \"status\": \"NORMALIZED\"}, \"ResultPath\": \"$.detail\", \"Next\": \"CheckResult\"}, \"CheckResult\": {\"Type\": \"Choice\", \"Choices\": [{\"Variable\": \"$.taskId\", \"StringEquals\": \"ok\", \"Next\": \"TaskSucceeded\"}], \"Default\": \"TaskFailed\"}, \"TaskSucceeded\": {\"Type\": \"Succeed\"}, \"TaskFailed\": {\"Type\": \"Fail\", \"Error\": \"TaskProcessingFailed\", \"Cause\": \"task processing did not complete successfully\"}}}",
+          "encryptionConfiguration": {
+            "__type": "com.amazonaws.swf.base.model#EncryptionConfiguration",
+            "type": "AWS_OWNED_KEY"
+          },
+          "loggingConfiguration": {
+            "__type": "com.amazonaws.swf.base.model#LoggingConfiguration",
+            "includeExecutionData": false,
+            "level": "OFF"
+          },
+          "name": "{{name}}",
+          "roleArn": "{{role_arn}}",
+          "stateMachineArn": "{{sm_arn}}",
+          "status": "ACTIVE",
+          "tracingConfiguration": {
+            "__type": "com.amazonaws.swf.base.model#TracingConfiguration",
+            "enabled": false
+          },
+          "type": "STANDARD",
+          "revisionId": null,
+          "label": null,
+          "description": null
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          },
+          {
+            "path": "$.revisionId",
+            "policy": "expect_absent"
+          },
+          {
+            "path": "$.label",
+            "policy": "expect_absent"
+          },
+          {
+            "path": "$.description",
+            "policy": "expect_absent"
+          },
+          {
+            "path": "$.creationDate",
+            "policy": "shape:json-document"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 4,
+      "phase": "teardown",
+      "service": "states",
+      "operation": "DeleteStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DeleteStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 5,
+      "phase": "teardown",
+      "service": "iam",
+      "operation": "DeleteRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "DeleteRole",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "overrides": [],
+        "ignore": []
+      }
+    }
+  ]
+}

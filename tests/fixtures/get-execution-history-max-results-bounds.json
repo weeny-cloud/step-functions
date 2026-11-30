@@ -1,0 +1,606 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "states-get-execution-history-max-results-bounds",
+  "scenario": "get-execution-history-max-results-bounds",
+  "task": "GetExecutionHistory of a finished single-Pass execution refuses maxResults of -1 and 1001 as validation errors. At the 1000 boundary it returns the whole history in order, carrying the execution input and the Pass state's injected result, and maxResults 0 selects the default page size, here returning the same events newest first.",
+  "metadata": {
+    "source": "recorded",
+    "service": "states",
+    "capture_region": "us-west-2",
+    "smithy_model": "present",
+    "smithy_namespace": "com.amazonaws.sfn"
+  },
+  "tags": [
+    "axis:rejection",
+    "cap:c3",
+    "concern:negative-classes",
+    "concern:data-plane",
+    "dp:api",
+    "plane:data"
+  ],
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    },
+    {
+      "name": "role_name",
+      "kind": "generated",
+      "generator": "name",
+      "prefix": "sim2real-probe-sfn-histmax-role-",
+      "suffix_length": 8
+    },
+    {
+      "name": "sm_name",
+      "kind": "generated",
+      "generator": "name",
+      "prefix": "sim2real-probe-sfn-histmax-",
+      "suffix_length": 8
+    },
+    {
+      "name": "role_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 1,
+        "path": "$.CreateRoleResponse.CreateRoleResult.Role.Arn"
+      }
+    },
+    {
+      "name": "sm_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 2,
+        "path": "$.stateMachineArn"
+      }
+    },
+    {
+      "name": "exec_a",
+      "kind": "generated",
+      "generator": "name",
+      "prefix": "sim2real-run-",
+      "suffix_length": 8
+    },
+    {
+      "name": "exec_a_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "setup",
+        "step": 3,
+        "path": "$.executionArn"
+      }
+    }
+  ],
+  "phases": [
+    {
+      "name": "setup",
+      "kind": "script"
+    },
+    {
+      "name": "task",
+      "kind": "script"
+    },
+    {
+      "name": "teardown",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "setup",
+      "service": "iam",
+      "operation": "CreateRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "CreateRole",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}",
+          "AssumeRolePolicyDocument": "{\"Version\": \"2012-10-17\", \"Statement\": [{\"Effect\": \"Allow\", \"Principal\": {\"Service\": \"states.amazonaws.com\"}, \"Action\": \"sts:AssumeRole\"}]}",
+          "Description": "sim2real-probe stepfunctions execution role"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only"
+      }
+    },
+    {
+      "index": 2,
+      "phase": "setup",
+      "service": "states",
+      "operation": "CreateStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "{{sm_name}}",
+          "definition": "{\"Comment\": \"Single Pass state that injects a fixed result\", \"StartAt\": \"Inject\", \"States\": {\"Inject\": {\"Type\": \"Pass\", \"Result\": {\"stage\": \"done\"}, \"ResultPath\": \"$.out\", \"End\": true}}}",
+          "roleArn": "{{role_arn}}",
+          "type": "STANDARD"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      },
+      "delay_before": 15.0
+    },
+    {
+      "index": 3,
+      "phase": "setup",
+      "service": "states",
+      "operation": "StartExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}",
+          "name": "{{exec_a}}",
+          "input": "{\"order\": 7}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 4,
+      "phase": "setup",
+      "service": "states",
+      "operation": "DescribeExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_a_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      },
+      "poll": {
+        "path": "$.status",
+        "until": [
+          "SUCCEEDED"
+        ],
+        "fail_on": [
+          "FAILED",
+          "TIMED_OUT",
+          "ABORTED"
+        ],
+        "max_attempts": 30,
+        "delay": 2
+      }
+    },
+    {
+      "index": 5,
+      "phase": "task",
+      "service": "states",
+      "operation": "GetExecutionHistory",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.GetExecutionHistory",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_a_arn}}",
+          "maxResults": -1
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazon.coral.validate#ValidationException",
+          "message": "1 validation error detected: Value '-1' at 'maxResults' failed to satisfy constraint: Member must have value greater than or equal to 0"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 6,
+      "phase": "task",
+      "service": "states",
+      "operation": "GetExecutionHistory",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.GetExecutionHistory",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_a_arn}}",
+          "maxResults": 1001
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazon.coral.validate#ValidationException",
+          "message": "1 validation error detected: Value '1001' at 'maxResults' failed to satisfy constraint: Member must have value less than or equal to 1000"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 7,
+      "phase": "task",
+      "service": "states",
+      "operation": "GetExecutionHistory",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.GetExecutionHistory",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_a_arn}}",
+          "maxResults": 1000
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "events": [
+            {
+              "__type": "com.amazonaws.swf.base.model#HistoryEvent",
+              "executionStartedEventDetails": {
+                "input": "{\"order\": 7}",
+                "inputDetails": {
+                  "truncated": false
+                },
+                "roleArn": "{{role_arn}}"
+              },
+              "id": 1,
+              "previousEventId": 0,
+              "timestamp": "<shaped-not-asserted>",
+              "type": "ExecutionStarted"
+            },
+            {
+              "__type": "com.amazonaws.swf.base.model#HistoryEvent",
+              "id": 2,
+              "previousEventId": 0,
+              "stateEnteredEventDetails": {
+                "input": "{\"order\": 7}",
+                "inputDetails": {
+                  "truncated": false
+                },
+                "name": "Inject"
+              },
+              "timestamp": "<shaped-not-asserted>",
+              "type": "PassStateEntered"
+            },
+            {
+              "__type": "com.amazonaws.swf.base.model#HistoryEvent",
+              "id": 3,
+              "previousEventId": 2,
+              "stateExitedEventDetails": {
+                "name": "Inject",
+                "output": "{\"order\":7,\"out\":{\"stage\":\"done\"}}",
+                "outputDetails": {
+                  "truncated": false
+                }
+              },
+              "timestamp": "<shaped-not-asserted>",
+              "type": "PassStateExited"
+            },
+            {
+              "__type": "com.amazonaws.swf.base.model#HistoryEvent",
+              "executionSucceededEventDetails": {
+                "output": "{\"order\":7,\"out\":{\"stage\":\"done\"}}",
+                "outputDetails": {
+                  "truncated": false
+                }
+              },
+              "id": 4,
+              "previousEventId": 3,
+              "timestamp": "<shaped-not-asserted>",
+              "type": "ExecutionSucceeded"
+            }
+          ]
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          },
+          {
+            "path": "$.events[0].timestamp",
+            "policy": "shape:timestamp-epoch-ms"
+          },
+          {
+            "path": "$.events[1].timestamp",
+            "policy": "shape:timestamp-epoch-ms"
+          },
+          {
+            "path": "$.events[2].timestamp",
+            "policy": "shape:timestamp-epoch-ms"
+          },
+          {
+            "path": "$.events[3].timestamp",
+            "policy": "shape:timestamp-epoch-ms"
+          }
+        ]
+      }
+    },
+    {
+      "index": 8,
+      "phase": "task",
+      "service": "states",
+      "operation": "GetExecutionHistory",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.GetExecutionHistory",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "executionArn": "{{exec_a_arn}}",
+          "maxResults": 0,
+          "reverseOrder": true
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "events": [
+            {
+              "__type": "com.amazonaws.swf.base.model#HistoryEvent",
+              "executionSucceededEventDetails": {
+                "output": "{\"order\":7,\"out\":{\"stage\":\"done\"}}",
+                "outputDetails": {
+                  "truncated": false
+                }
+              },
+              "id": 4,
+              "previousEventId": 3,
+              "timestamp": "<shaped-not-asserted>",
+              "type": "ExecutionSucceeded"
+            },
+            {
+              "__type": "com.amazonaws.swf.base.model#HistoryEvent",
+              "id": 3,
+              "previousEventId": 2,
+              "stateExitedEventDetails": {
+                "name": "Inject",
+                "output": "{\"order\":7,\"out\":{\"stage\":\"done\"}}",
+                "outputDetails": {
+                  "truncated": false
+                }
+              },
+              "timestamp": "<shaped-not-asserted>",
+              "type": "PassStateExited"
+            },
+            {
+              "__type": "com.amazonaws.swf.base.model#HistoryEvent",
+              "id": 2,
+              "previousEventId": 0,
+              "stateEnteredEventDetails": {
+                "input": "{\"order\": 7}",
+                "inputDetails": {
+                  "truncated": false
+                },
+                "name": "Inject"
+              },
+              "timestamp": "<shaped-not-asserted>",
+              "type": "PassStateEntered"
+            },
+            {
+              "__type": "com.amazonaws.swf.base.model#HistoryEvent",
+              "executionStartedEventDetails": {
+                "input": "{\"order\": 7}",
+                "inputDetails": {
+                  "truncated": false
+                },
+                "roleArn": "{{role_arn}}"
+              },
+              "id": 1,
+              "previousEventId": 0,
+              "timestamp": "<shaped-not-asserted>",
+              "type": "ExecutionStarted"
+            }
+          ]
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "ignore": [
+          "$.ResponseMetadata"
+        ],
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          },
+          {
+            "path": "$.events[0].timestamp",
+            "policy": "shape:timestamp-epoch-ms"
+          },
+          {
+            "path": "$.events[1].timestamp",
+            "policy": "shape:timestamp-epoch-ms"
+          },
+          {
+            "path": "$.events[2].timestamp",
+            "policy": "shape:timestamp-epoch-ms"
+          },
+          {
+            "path": "$.events[3].timestamp",
+            "policy": "shape:timestamp-epoch-ms"
+          }
+        ]
+      }
+    },
+    {
+      "index": 9,
+      "phase": "teardown",
+      "service": "states",
+      "operation": "DeleteStateMachine",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DeleteStateMachine",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "{{sm_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "application/x-amz-json-1.0"
+        }
+      },
+      "match": {
+        "mode": "status-only",
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      },
+      "optional": true
+    },
+    {
+      "index": 10,
+      "phase": "teardown",
+      "service": "iam",
+      "operation": "DeleteRole",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "Content-Type": "application/x-www-form-urlencoded; charset=utf-8"
+        },
+        "body": {
+          "Action": "DeleteRole",
+          "Version": "2010-05-08",
+          "RoleName": "{{role_name}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "headers": {
+          "content-type": "text/xml"
+        }
+      },
+      "match": {
+        "mode": "status-only"
+      }
+    }
+  ]
+}

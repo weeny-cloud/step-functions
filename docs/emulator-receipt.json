@@ -1,0 +1,47 @@
+{
+  "status": "SUCCEEDED",
+  "error": null,
+  "cause": null,
+  "output": "{\"order\":\"order-17\",\"approved\":true,\"receipt\":{\"MD5OfMessageBody\":\"f42cb98370351f9c34167bf8851e9c81\",\"MessageId\":\"3b418ebd-9e0c-4cba-b5ca-d5e1fd12dbab\",\"SdkHttpMetadata\":{\"AllHttpHeaders\":{\"content-type\":[\"application/x-amz-json-1.0\"],\"x-amzn-requestid\":[\"6132015a-2985-418f-b677-ef692dfb5e29\"],\"content-length\":[\"106\"]},\"HttpHeaders\":{\"content-type\":\"application/x-amz-json-1.0\",\"x-amzn-requestid\":\"6132015a-2985-418f-b677-ef692dfb5e29\",\"content-length\":\"106\"},\"HttpStatusCode\":200},\"SdkResponseMetadata\":{\"RequestId\":\"6132015a-2985-418f-b677-ef692dfb5e29\"}}}",
+  "receipt": {
+    "order": "order-17",
+    "execution": "arn:aws:states:us-east-1:000000000000:execution:orders-c1bcd8e1db:test"
+  },
+  "event": {
+    "version": "0",
+    "id": "18ecd8a9-a924-fb74-0000-000000000011",
+    "detail-type": "ReceiptQueued",
+    "source": "orders",
+    "account": "000000000000",
+    "time": "2026-11-30T14:22:54Z",
+    "region": "us-east-1",
+    "resources": [
+      "arn:aws:states:us-east-1:000000000000:execution:orders-c1bcd8e1db:test",
+      "arn:aws:states:us-east-1:000000000000:stateMachine:orders-c1bcd8e1db"
+    ],
+    "detail": {
+      "order": "order-17",
+      "messageId": "3b418ebd-9e0c-4cba-b5ca-d5e1fd12dbab"
+    }
+  },
+  "history": [
+    "ExecutionStarted",
+    "ChoiceStateEntered",
+    "ChoiceStateExited",
+    "WaitStateEntered",
+    "WaitStateExited",
+    "TaskStateEntered",
+    "TaskScheduled",
+    "TaskStarted",
+    "TaskSucceeded",
+    "TaskStateExited",
+    "TaskStateEntered",
+    "TaskScheduled",
+    "TaskStarted",
+    "TaskSucceeded",
+    "TaskStateExited",
+    "SucceedStateEntered",
+    "SucceedStateExited",
+    "ExecutionSucceeded"
+  ]
+}
