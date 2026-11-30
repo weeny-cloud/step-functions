@@ -1026,8 +1026,8 @@ fn validate_scope(d: &Value, inherited: bool, local: bool) -> Result<()> {
                     if jsonata {
                         fields(r, &["Condition", "Assign", "Output", "Next"])?;
                         ensure!(
-                            query::is_expression(&r["Condition"]),
-                            "Condition must be a JSONata expression"
+                            r["Condition"].is_boolean() || query::is_expression(&r["Condition"]),
+                            "Condition must be a boolean or a JSONata expression"
                         );
                         query::validate_fields(r, &["Condition", "Assign", "Output"])?;
                     } else {

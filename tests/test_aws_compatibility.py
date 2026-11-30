@@ -119,6 +119,20 @@ class Compatibility(unittest.TestCase):
                 tested = client.test_state(definition=json.dumps(choice), input=json.dumps(payload))
                 self.assertEqual(json.loads(tested["output"]), expected)
 
+        literal = dict(choice, Choices=[
+            {"Condition": False, "Next": "Ignored"},
+            {"Condition": True, "Next": "Done"},
+        ])
+        machine = server.create({
+            "Route": literal,
+            "Ignored": {"Type": "Fail"},
+            "Done": {"Type": "Succeed"},
+        }, "literal-choice")
+        actual = server.finished(server.run(machine, data='{"matched":true}'))
+        self.assertEqual(json.loads(actual["output"]), {"matched": True})
+        tested = client.test_state(definition=json.dumps(literal), input='{"matched":true}')
+        self.assertEqual(tested["nextState"], "Done")
+
     def test_test_state_evaluates_jsonata_fail_and_catch(self):
         client = self.server.client
         fail = {

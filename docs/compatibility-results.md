@@ -16,6 +16,8 @@ The 0.3 comparison candidate (`326146b`) used AWS Emulator v1.0.918 as the local
 
 A case passes when every graded assertion matches. The comparison used signed requests against fresh local services and kept Step Functions requests and assertions intact. Weeny used its configured role for fixture-only IAM setup and the configured account for eligible STS lookups. The score covers this corpus. Individual workloads should be verified with their own definitions, integrations, and failure cases. [Published emulator scores](https://github.com/aws/aws-emulator/releases/download/v1.0.918/scores.json.gz) · [LocalStack snapshot source](https://github.com/localstack/localstack/tree/8b9a79f05846835cf4dff63ab7eefdde9df83783/tests/aws/services/stepfunctions/v2)
 
+Follow-up signed probes found two JSONata Choice differences in AWS Emulator v1.0.918. It applied the top-level `Output` to a matching rule that omitted its own output, and accepted a literal boolean condition at create time but failed when it evaluated the condition. The release follows ASL on both cases. These probes ran against the emulator. [ASL Choice rules](https://states-language.net/spec.html#choice-state)
+
 ## Scope and priorities
 
 - The portable starting point is Standard workflows with Activities and operator-bound SQS and EventBridge tasks. Version 0.3 also includes bounded JSONata, inline and array-backed Distributed Map, and synchronous Express. [Worker and execution guide](workers-map-express.md)
