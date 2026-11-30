@@ -1,6 +1,6 @@
 # Weeny Step Functions
 
-Run durable, named Standard workflows through the AWS Step Functions CLI or SDK and JSONPath Amazon States Language. Run one SQLite-backed Weeny instance or three Raft voters. The engine supports all eight state types in its JSONPath subset, including Parallel and inline Map. [Compatibility](docs/standard-release.md) · [Operations](docs/operations.md)
+Run durable, named Standard workflows through the AWS Step Functions CLI or SDK and JSONPath Amazon States Language. Run one SQLite-backed Weeny instance or three Raft voters. The engine supports all eight state types in its JSONPath subset, including Parallel and inline Map. [Compatibility](docs/standard-release.md) · [Operations](docs/operations.md) · [Architecture](docs/architecture.md)
 
 ## Run a workflow
 

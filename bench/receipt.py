@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tests"))
-from support import ROOT, Server
+from support import ROOT, Server, eventually
 from stack import services
 
 SECRET = "isolated-local-fixture-secret-123456789"
@@ -83,20 +83,36 @@ class Destinations:
 
 
 class Weeny:
-    def __init__(self, stack, tmp, d):
-        self.s = Server(
-            tmp,
-            {d.queues["receipts"]: dict(d.credentials, endpoint=d.endpoints["sqs"])},
-            {
-                "default": dict(
-                    endpoint=d.endpoints["events"],
-                    access_key="events",
-                    secret_key=SECRET,
-                )
-            },
-        ).start()
-        stack.callback(self.s.kill)
+    def __init__(self, stack, tmp, d, voters=1):
         self.queue = d.queues["receipts"]
+        queues = {self.queue: dict(d.credentials, endpoint=d.endpoints["sqs"])}
+        buses = {
+            "default": {
+                "endpoint": d.endpoints["events"],
+                "access_key": "events",
+                "secret_key": SECRET,
+            }
+        }
+        if voters == 1:
+            self.s = Server(tmp, queues, buses).start()
+            stack.callback(self.s.kill)
+        else:
+            from test_cluster import Node
+
+            nodes = []
+            for voter in (1, 2, 3):
+                node = Node(tmp, voter, queues, buses=buses, snapshot_interval=1024)
+                stack.callback(node.kill)
+                nodes.append(node.start())
+            first = nodes[0]
+            result, body = first.http(
+                first.admin, "/cluster/initialize", {n.voter: n.peer for n in nodes}
+            )
+            if result != 204:
+                raise RuntimeError(body)
+            self.s = eventually(
+                lambda: next((n for n in nodes if n.ready()), None), timeout=15
+            )
 
     def prepare(self, wait):
         states = json.loads((ROOT / "examples/receipt.asl.json").read_text())["States"]
@@ -173,6 +189,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("engine", choices=["weeny", "dbos", "temporal", "conductor"])
     ap.add_argument("--bin-dir", type=Path, required=True)
+    ap.add_argument("--weeny-voters", type=int, choices=(1, 3), default=1)
     ap.add_argument("--count", type=int, default=128)
     ap.add_argument("--concurrency", type=int, default=16)
     ap.add_argument("--reps", type=int, default=3)
@@ -184,13 +201,15 @@ def main():
     args = ap.parse_args()
     if min(args.count, args.concurrency, args.reps) < 1:
         ap.error("count, concurrency and reps must be positive")
+    if args.weeny_voters != 1 and args.engine != "weeny":
+        ap.error("--weeny-voters is only available with weeny")
     with args.output.open("x") as out:
         for rep in range(args.offset, args.offset + args.reps):
             with TemporaryDirectory() as td, ExitStack() as stack:
                 tmp = Path(td)
                 d = Destinations(stack, tmp, args.bin_dir.resolve())
                 if args.engine == "weeny":
-                    engine = Weeny(stack, tmp, d)
+                    engine = Weeny(stack, tmp, d, args.weeny_voters)
                 else:
                     from importlib import import_module
 
@@ -199,6 +218,9 @@ def main():
                 for wait in waits if args.wait is None else (args.wait,):
                     row = dict(
                         engine=args.engine,
+                        weeny_voters=args.weeny_voters
+                        if args.engine == "weeny"
+                        else None,
                         **trial(engine, d, wait, rep, args.count, args.concurrency),
                     )
                     print(json.dumps(row), file=out, flush=True)

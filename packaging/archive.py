@@ -53,6 +53,7 @@ def archive(binary, target, output):
         "README.md": source / "README.md",
         "NOTICE": source / "NOTICE",
         "CHANGELOG.md": source / "CHANGELOG.md",
+        "SECURITY.md": source / "SECURITY.md",
     }
     for directory in ("bench", "docs", "examples", "packaging", "tests"):
         for path in sorted((source / directory).rglob("*")):

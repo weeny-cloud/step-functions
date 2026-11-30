@@ -20,7 +20,7 @@ sudo systemctl enable --now weeny-step-functions
 
 ## Three voters
 
-Run voter 1, voter 2 and voter 3 on separate hosts and disks. Copy the [cluster config](../packaging/cluster.example.json), set a unique positive `node_id` per voter and set `peer_listen` to the private interface for Raft. Use the same API identity, operator bindings and random cluster token on each member. Generate a dedicated token with `openssl rand -hex 32`. Member RPCs verify the token, intended destination ID and shared configuration fingerprint. Keep the peer port off public interfaces. For networks without transport isolation, use authenticated TLS proxies and advertise their HTTPS origins.
+Run voter 1, voter 2 and voter 3 on separate hosts and disks with synchronized clocks. Copy the [cluster config](../packaging/cluster.example.json), set a unique positive `node_id` per voter and set `peer_listen` to the private interface for Raft. Use the same API identity, operator bindings and random cluster token on each member. Generate a dedicated token with `openssl rand -hex 32`. Member RPCs verify the token, intended destination ID and shared configuration fingerprint. Keep the peer port off public interfaces. For networks without transport isolation, use authenticated TLS proxies and advertise their HTTPS origins.
 
 Start each member with an empty voter-specific directory. Initialize once on voter 1. The body maps voter IDs to reachable peer origins, separate from the signed API origins.
 

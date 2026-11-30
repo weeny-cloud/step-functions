@@ -28,15 +28,17 @@ def docker(*args):
 
 
 class Node(Server):
-    def __init__(self, tmp, voter, bindings, network=None):
+    def __init__(
+        self, tmp, voter, bindings, network=None, *, buses=None, snapshot_interval=8
+    ):
         self.directory = tmp / str(voter)
         self.directory.mkdir()
-        super().__init__(self.directory, queues=bindings)
+        super().__init__(self.directory, queues=bindings, buses=buses)
         self.admin = f"http://127.0.0.1:{port()}"
         self.config["cluster"] = {
             "node_id": voter,
             "token": TOKEN,
-            "snapshot_interval": 8,
+            "snapshot_interval": snapshot_interval,
             "peer_listen": self.admin.removeprefix("http://"),
         }
         self.network = network

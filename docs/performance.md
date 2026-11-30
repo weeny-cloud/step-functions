@@ -1,5 +1,7 @@
 # Receipt workflow performance
 
+This page covers the standalone performance pass at commit `f134969`. The Standard release also measures the current engine with one and three voters. [Replication benchmark](cluster-performance.md)
+
 On this single-host workload, grouping SQLite commits increased Weeny throughput from 21.89 to 45.23 immediate receipts per second and lowered observed completion p99 from 853 to 431 ms. With a one-second durable timer, throughput rose from 11.54 to 13.63/s and p99 fell from 1,824 to 1,379 ms. DBOS had the highest median throughput in both workloads. Optimized Weeny had the lowest observed completion p99 in both. [Raw samples](performance-samples.jsonl)
 
 ## Measured results
