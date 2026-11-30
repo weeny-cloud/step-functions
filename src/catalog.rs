@@ -19,12 +19,20 @@ pub struct Target {
     pub alias: Option<String>,
 }
 
-pub fn definition(raw: &str) -> Result<()> {
+pub fn definition_for(raw: &str, kind: &str) -> Result<()> {
     if raw.len() > 1048576 {
         bail!(err("InvalidDefinition", "definition exceeds 1 MiB"));
     }
     let doc = serde_json::from_str(raw).map_err(|e| err("InvalidDefinition", e.to_string()))?;
-    asl::validate(&doc).map_err(|e| err("InvalidDefinition", e.to_string()))
+    asl::validate(&doc)
+        .and_then(|()| {
+            if kind == "EXPRESS" {
+                crate::express::validate(&doc)
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|e| err("InvalidDefinition", e.to_string()))
 }
 
 fn base_arn<'a>(app: &Config, target: &'a str) -> Result<(&'a str, Option<&'a str>)> {
@@ -292,7 +300,7 @@ fn alias_arn<'a>(app: &Config, p: &'a Value) -> Result<&'a str> {
     Ok(a)
 }
 
-fn list_page(
+pub(crate) fn list_page(
     db: &Connection,
     app: &Config,
     op: &str,
@@ -368,11 +376,16 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
     match op {
         "ValidateStateMachineDefinition" => {
             fields(p, &["definition", "type", "severity", "maxResults"])?;
-            if p.get("type").is_some_and(|t| t != "STANDARD") {
-                bail!(invalid("only STANDARD is supported"));
+            let kind = p
+                .get("type")
+                .map(|_| string(p, "type"))
+                .transpose()?
+                .unwrap_or("STANDARD");
+            if !matches!(kind, "STANDARD" | "EXPRESS") {
+                bail!(invalid("invalid state machine type"));
             }
             let raw = string(p, "definition")?;
-            Ok(match definition(raw) {
+            Ok(match definition_for(raw, kind) {
                 Ok(()) => json!({"result":"OK","diagnostics":[],"truncated":false}),
                 Err(e) => {
                     json!({"result":"FAIL","diagnostics":[{"severity":"ERROR","code":"INVALID_ASL","message":e.to_string()}],"truncated":false})
@@ -404,7 +417,7 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 .map(|_| string(p, "definition"))
                 .transpose()?
                 .unwrap_or(&target.definition);
-            definition(raw)?;
+            definition_for(raw, crate::express::machine_type(db, a)?)?;
             let revision = put_revision(db, a, raw)?;
             let mut result = json!({"updateDate":seconds(now()),"revisionId":revision});
             if boolean(p, "publish")? {
@@ -448,6 +461,13 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 "definition":run.definition(db)?,"roleArn":app.role_arn,"updateDate":seconds(original),
                 "loggingConfiguration":{"level":"OFF","includeExecutionData":false},"tracingConfiguration":{"enabled":false},
                 "encryptionConfiguration":{"type":"AWS_OWNED_KEY"}});
+            if let Some(id) = &run.map_run {
+                let definition: Value = serde_json::from_str(&run.definition(db)?)?;
+                let mut child = crate::fanout::scope(&definition, run.branch.as_ref()).clone();
+                child.as_object_mut().unwrap().remove("ProcessorConfig");
+                response["mapRunArn"] = json!(id);
+                response["definition"] = json!(child.to_string());
+            }
             if let Some(id) = run.revision {
                 let time: i64 =
                     db.query_row("SELECT updated FROM revisions WHERE id=?", [&id], |r| {
@@ -474,14 +494,18 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                 p,
                 (
                     "stateMachines",
-                    "SELECT arn,created FROM machines WHERE arn>? AND NOT EXISTS(SELECT 1 FROM machine_heads WHERE machine=arn AND deleted=1) ORDER BY arn LIMIT ?",
+                    "SELECT m.arn,coalesce(h.created_override,m.created),
+                      CASE WHEN e.machine IS NOT NULL THEN 'EXPRESS' ELSE 'STANDARD' END
+                    FROM machines m LEFT JOIN machine_heads h ON h.machine=m.arn
+                    LEFT JOIN express_machines e ON e.machine=m.arn
+                    WHERE m.arn>? AND coalesce(h.deleted,0)=0 ORDER BY m.arn LIMIT ?",
                 ),
                 &[],
                 |r| {
                     let a: String = r.get(0)?;
                     Ok((
                         a.clone(),
-                        json!({"stateMachineArn":a,"name":a.rsplit(':').next(),"type":"STANDARD","creationDate":seconds(r.get(1)?)}),
+                        json!({"stateMachineArn":a,"name":a.rsplit(':').next(),"type":r.get::<_,String>(2)?,"creationDate":seconds(r.get(1)?)}),
                     ))
                 },
             )
@@ -489,15 +513,38 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
         "ListExecutions" => {
             fields(
                 p,
-                &["stateMachineArn", "statusFilter", "maxResults", "nextToken"],
+                &[
+                    "stateMachineArn",
+                    "mapRunArn",
+                    "statusFilter",
+                    "redriveFilter",
+                    "maxResults",
+                    "nextToken",
+                ],
             )?;
-            let requested = string(p, "stateMachineArn")?;
-            let (base, qualification) = base_arn(app, requested)?;
-            machine(db, base)?;
-            let scope = match qualification {
-                None => "",
-                Some(q) if q.bytes().all(|c| c.is_ascii_digit()) => "version",
-                _ => "alias",
+            let (requested, base, scope, map) = if p.get("mapRunArn").is_some() {
+                if p.get("stateMachineArn").is_some() {
+                    bail!(invalid("use one of mapRunArn or stateMachineArn"));
+                }
+                let map = string(p, "mapRunArn")?;
+                crate::map_run::lookup(app, db, map)?;
+                ("", "", "", map)
+            } else {
+                let requested = string(p, "stateMachineArn")?;
+                let (base, qualifier) = base_arn(app, requested)?;
+                machine(db, base)?;
+                if crate::express::machine_type(db, base)? == "EXPRESS" {
+                    bail!(err(
+                        "StateMachineTypeNotSupported",
+                        "ListExecutions requires STANDARD"
+                    ));
+                }
+                let scope = match qualifier {
+                    None => "",
+                    Some(q) if q.bytes().all(|c| c.is_ascii_digit()) => "version",
+                    _ => "alias",
+                };
+                (requested, base, scope, "")
             };
             let status = optional_text(p, "statusFilter", 32)?.unwrap_or("");
             if !matches!(
@@ -506,14 +553,26 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
             ) {
                 bail!(invalid("invalid statusFilter"));
             }
-            list_page(db,app,op,p,("executions", "WITH filtered AS (SELECT snapshot, printf('%020d:', 9999999999999999-coalesce(json_extract(snapshot,'$.stop'),json_extract(snapshot,'$.redrive_date'),json_extract(snapshot,'$.start'))) || arn AS cursor
-                FROM runs WHERE json_extract(snapshot,'$.branch') IS NULL AND json_extract(snapshot,'$.machine')=? AND (?='' OR json_extract(snapshot,'$.'||?)=?) AND (?='' OR json_extract(snapshot,'$.status')=?))
-                SELECT cursor,snapshot FROM filtered WHERE cursor>? ORDER BY cursor LIMIT ?"), &[&base,&scope,&scope,&requested,&status,&status], |r| {
+            let redrive = optional_text(p, "redriveFilter", 32)?.unwrap_or("");
+            if !redrive.is_empty()
+                && (map.is_empty() || !matches!(redrive, "REDRIVEN" | "NOT_REDRIVEN"))
+            {
+                bail!(invalid(
+                    "redriveFilter requires mapRunArn and a valid filter"
+                ));
+            }
+            list_page(db,app,op,p,("executions","WITH filtered AS (
+                SELECT snapshot,printf('%020d:',9999999999999999-coalesce(json_extract(snapshot,'$.stop'),json_extract(snapshot,'$.redrive_date'),json_extract(snapshot,'$.start')))||arn AS cursor
+                FROM runs WHERE ((?!='' AND json_extract(snapshot,'$.map_run')=? AND phase!='queued') OR
+                (?='' AND json_extract(snapshot,'$.branch') IS NULL AND json_extract(snapshot,'$.machine')=? AND (?='' OR json_extract(snapshot,'$.'||?)=?)))
+                AND (?='' OR json_extract(snapshot,'$.status')=?)
+                AND (?='' OR (?='REDRIVEN')=(coalesce(json_extract(snapshot,'$.redrive_count'),0)>0)))
+                SELECT cursor,snapshot FROM filtered WHERE cursor>? ORDER BY cursor LIMIT ?"), &[&map,&map,&map,&base,&scope,&scope,&requested,&status,&status,&redrive,&redrive], |r| {
                     let raw:String=r.get(1)?;
                     let v:Value=serde_json::from_str(&raw).map_err(|e|rusqlite::Error::FromSqlConversionFailure(1,rusqlite::types::Type::Text,Box::new(e)))?;
                     let mut out=json!({"executionArn":v["arn"],"stateMachineArn":v["machine"],"name":v["name"],"status":v["status"],"startDate":seconds(v["start"].as_i64().unwrap())});
                     for (from,to) in [("stop","stopDate"),("redrive_date","redriveDate")] { if let Some(t)=v[from].as_i64() {out[to]=json!(seconds(t));} }
-                    for (from,to) in [("version","stateMachineVersionArn"),("alias","stateMachineAliasArn"),("redrive_count","redriveCount")] {if let Some(x)=v.get(from) {out[to]=x.clone();}}
+                    for (from,to) in [("version","stateMachineVersionArn"),("alias","stateMachineAliasArn"),("redrive_count","redriveCount"),("map_run","mapRunArn")] {if let Some(x)=v.get(from) {out[to]=x.clone();}}
                     Ok((r.get(0)?,out))
                 })
         }

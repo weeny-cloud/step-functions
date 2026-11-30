@@ -1,0 +1,388 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "stepfunctions-activity-crud-lifecycle",
+  "scenario": "activity-crud-lifecycle",
+  "task": "Graded task: states CreateActivity answers 200; states DescribeActivity answers 200; states ListActivities answers 200; states DeleteActivity answers 200; states DescribeActivity answers 400 ActivityDoesNotExist; states CreateActivity answers 400 ValidationException; states DeleteActivity answers 400 InvalidArn.",
+  "metadata": {
+    "source": "simparityprobe",
+    "service": "stepfunctions",
+    "capture_region": "us-west-2",
+    "smithy_model": "present",
+    "smithy_namespace": "com.amazonaws.sfn"
+  },
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    },
+    {
+      "name": "resource_name",
+      "kind": "input",
+      "pinned": "sim2real-probe-stepfunctions-activity-65136444"
+    },
+    {
+      "name": "activity_arn",
+      "kind": "minted",
+      "origin": {
+        "phase": "task",
+        "step": 1,
+        "path": "$.activityArn"
+      },
+      "uses": [
+        {
+          "phase": "task",
+          "step": 2,
+          "path": "$.body"
+        },
+        {
+          "phase": "task",
+          "step": 4,
+          "path": "$.body"
+        },
+        {
+          "phase": "task",
+          "step": 5,
+          "path": "$.body"
+        }
+      ]
+    }
+  ],
+  "phases": [
+    {
+      "name": "task",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "task",
+      "service": "states",
+      "operation": "CreateActivity",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateActivity",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "{{resource_name}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "activityArn": "{{activity_arn}}",
+          "creationDate": 1787820133.081
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "143"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$.activityArn",
+            "policy": "shape:arn"
+          },
+          {
+            "path": "$.creationDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 2,
+      "phase": "task",
+      "service": "states",
+      "operation": "DescribeActivity",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeActivity",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "activityArn": "{{activity_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "activityArn": "{{activity_arn}}",
+          "creationDate": 1787820133.081,
+          "encryptionConfiguration": {
+            "__type": "com.amazonaws.swf.base.model#EncryptionConfiguration",
+            "type": "AWS_OWNED_KEY"
+          },
+          "name": "{{resource_name}}"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "314"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$.creationDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 3,
+      "phase": "task",
+      "service": "states",
+      "operation": "ListActivities",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.ListActivities",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {}
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "activities": [
+            {
+              "activityArn": "{{activity_arn}}",
+              "creationDate": 1787820133.081,
+              "name": "{{resource_name}}"
+            }
+          ]
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "216"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$.activities[0].creationDate",
+            "policy": "shape:timestamp-epoch"
+          },
+          {
+            "path": "$.activities",
+            "policy": "shape:array-unordered"
+          },
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 4,
+      "phase": "task",
+      "service": "states",
+      "operation": "DeleteActivity",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DeleteActivity",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "activityArn": "{{activity_arn}}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {},
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "2"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          },
+          {
+            "path": "$",
+            "policy": "shape:json-document"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    },
+    {
+      "index": 5,
+      "phase": "task",
+      "service": "states",
+      "operation": "DescribeActivity",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DescribeActivity",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "activityArn": "{{activity_arn}}"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#ActivityDoesNotExist",
+          "message": "Activity Does Not Exist: '{{activity_arn}}'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "201"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 6,
+      "phase": "task",
+      "service": "states",
+      "operation": "CreateActivity",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.CreateActivity",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazon.coral.validate#ValidationException",
+          "message": "1 validation error detected: Value 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' at 'name' failed to satisfy constraint: Member must have length less than or equal to 80"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "278"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 7,
+      "phase": "task",
+      "service": "states",
+      "operation": "DeleteActivity",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.DeleteActivity",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "activityArn": "not-a-valid-arn"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#InvalidArn",
+          "message": "Invalid Arn: 'Invalid ARN prefix: not-a-valid-arn'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "121"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      },
+      "expect_status": 400
+    }
+  ],
+  "tags": [
+    "axis:happy-path",
+    "cap:c1",
+    "concern:negative-classes",
+    "concern:representation",
+    "plane:control"
+  ]
+}

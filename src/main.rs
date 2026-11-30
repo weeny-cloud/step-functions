@@ -1,12 +1,16 @@
+mod activity;
 mod api;
 mod asl;
 mod auth;
 mod catalog;
 mod cluster;
 mod engine;
+mod express;
 mod fanout;
 mod lifecycle;
+mod map_run;
 mod raft_storage;
+mod state_test;
 mod store;
 mod tasks;
 use anyhow::{Context, Result, ensure};
@@ -76,6 +80,7 @@ struct App {
     requests: AtomicU64,
     request_errors: AtomicU64,
     dispatches: AtomicU64,
+    express_slots: tokio::sync::Semaphore,
 }
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -223,6 +228,7 @@ async fn main() -> Result<()> {
         requests: AtomicU64::new(0),
         request_errors: AtomicU64::new(0),
         dispatches: AtomicU64::new(0),
+        express_slots: tokio::sync::Semaphore::new(64),
         notify: Notify::new(),
         http: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())

@@ -2092,12 +2092,13 @@ dependencies = [
 
 [[package]]
 name = "weeny-step-functions"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
  "chrono",
  "fs2",
+ "futures-util",
  "hex",
  "hmac",
  "openraft",

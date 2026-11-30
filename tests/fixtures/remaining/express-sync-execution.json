@@ -1,0 +1,118 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "sync-states-express-sync-execution",
+  "scenario": "express-sync-execution",
+  "task": "Graded task: StartSyncExecution answers 400 StateMachineDoesNotExist; StartSyncExecution answers 400 InvalidArn.",
+  "metadata": {
+    "source": "simparityprobe",
+    "service": "states",
+    "capture_region": "us-west-2",
+    "smithy_namespace": "com.amazonaws.sfn",
+    "smithy_model": "present"
+  },
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    }
+  ],
+  "phases": [
+    {
+      "name": "task",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "task",
+      "service": "states",
+      "operation": "StartSyncExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartSyncExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "arn:aws:states:{{region}}:{{account}}:stateMachine:nonexistent",
+          "input": "{}"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#StateMachineDoesNotExist",
+          "message": "State Machine Does Not Exist: 'arn:aws:states:{{region}}:{{account}}:stateMachine:nonexistent'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "expect_status": 400
+    },
+    {
+      "index": 2,
+      "phase": "task",
+      "service": "states",
+      "operation": "StartSyncExecution",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.StartSyncExecution",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "stateMachineArn": "not-an-arn",
+          "input": "{}"
+        }
+      },
+      "output": {
+        "status": 400,
+        "body": {
+          "__type": "com.amazonaws.swf.service.v2.model#InvalidArn",
+          "message": "Invalid Arn: 'Invalid ARN prefix: not-an-arn'"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ]
+      },
+      "expect_status": 400
+    }
+  ],
+  "tags": [
+    "axis:rejection",
+    "cap:c1",
+    "concern:negative-classes",
+    "dp:api",
+    "plane:data"
+  ]
+}

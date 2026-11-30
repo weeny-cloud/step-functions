@@ -1,5 +1,5 @@
 use crate::{
-    asl, engine,
+    asl, engine, map_run,
     store::{Branch, Fanout, Run, Scope, now},
 };
 use anyhow::{Result, anyhow, ensure};
@@ -64,9 +64,17 @@ pub fn inputs(run: &Run, state: &Value, input: Value) -> Result<Vec<String>> {
     Ok(parts)
 }
 
-pub fn start(db: &Connection, run: &mut Run, state: &Value, inputs: Vec<String>) -> Result<()> {
+pub fn start(
+    db: &Connection,
+    run: &mut Run,
+    state: &Value,
+    inputs: Vec<String>,
+    settings: Option<map_run::Settings>,
+) -> Result<()> {
     let map = state["Type"] == "Map";
-    let concurrency = if map {
+    let concurrency = if let Some(settings) = &settings {
+        settings.concurrency as usize
+    } else if map {
         state["MaxConcurrency"]
             .as_u64()
             .filter(|n| *n > 0)
@@ -88,7 +96,18 @@ pub fn start(db: &Connection, run: &mut Run, state: &Value, inputs: Vec<String>)
         },
         json!({"length":inputs.len()}),
     )?;
+    let map_run = settings
+        .as_ref()
+        .map(|settings| map_run::begin(db, run, state, settings))
+        .transpose()?;
+    let public_prefix = map_run.as_deref().map(|id| {
+        id.rsplit_once(':')
+            .unwrap()
+            .0
+            .replacen(":mapRun:", ":execution:", 1)
+    });
     let time = now();
+    let generation = run.last;
     for (index, input) in inputs.into_iter().enumerate() {
         let doc = if map {
             processor(state)
@@ -103,10 +122,20 @@ pub fn start(db: &Connection, run: &mut Run, state: &Value, inputs: Vec<String>)
             state: run.state.clone(),
             parallel_index: (!map).then_some(index),
         });
+        let name = if map_run.is_some() {
+            crate::store::new_id().to_string()
+        } else {
+            run.name.clone()
+        };
+        let arn = if let Some(prefix) = &public_prefix {
+            format!("{prefix}:{name}")
+        } else {
+            format!("{}~{}~{index}", run.arn, run.last)
+        };
         let mut child = Run {
-            arn: format!("{}~{}~{index}", run.arn, run.last),
+            arn,
             machine: run.machine.clone(),
-            name: run.name.clone(),
+            name,
             input: input.clone(),
             state: asl::string(doc, "StartAt")?.into(),
             data: input,
@@ -123,7 +152,7 @@ pub fn start(db: &Connection, run: &mut Run, state: &Value, inputs: Vec<String>)
             .into(),
             due: time,
             retries: vec![],
-            last: run.last,
+            last: if map_run.is_some() { 0 } else { run.last },
             revision: run.revision.clone(),
             version: None,
             alias: None,
@@ -138,19 +167,32 @@ pub fn start(db: &Connection, run: &mut Run, state: &Value, inputs: Vec<String>)
                 index,
                 label: run.state.clone(),
                 map,
+                generation,
             }),
             fanout: None,
+            map_run: map_run.clone(),
+            deadline_ms: doc["TimeoutSeconds"]
+                .as_i64()
+                .map(|seconds| run.deadline().min(time + seconds * 1000))
+                .or(run.deadline_ms),
+            ephemeral: run.ephemeral,
         };
+        child.save(db)?;
         if child.phase == "ready" {
             iteration_started(db, &mut child)?;
+            child.save(db)?;
         }
-        child.save(db)?;
         db.execute(
             "INSERT INTO branches VALUES(?,?,?)",
             params![child.arn, run.arn, index],
         )?;
     }
-    run.fanout = Some(Fanout { concurrency, map });
+    run.fanout = Some(Fanout {
+        concurrency,
+        map,
+        map_run,
+        generation,
+    });
     run.phase = "join".into();
     run.due = time;
     Ok(())
@@ -158,7 +200,16 @@ pub fn start(db: &Connection, run: &mut Run, state: &Value, inputs: Vec<String>)
 
 fn iteration_started(db: &Connection, child: &mut Run) -> Result<()> {
     let info = child.branch.as_ref().unwrap();
-    if info.map {
+    if child.map_run.is_some() {
+        if child.last == 0 {
+            child.event(
+                db,
+                "ExecutionStarted",
+                "executionStartedEventDetails",
+                crate::store::io("input", &child.input),
+            )?;
+        }
+    } else if info.map {
         child.event(
             db,
             "MapIterationStarted",
@@ -169,17 +220,47 @@ fn iteration_started(db: &Connection, child: &mut Run) -> Result<()> {
     Ok(())
 }
 
-fn children(db: &Connection, parent: &str) -> Result<Vec<(String, String, String)>> {
-    Ok(db.prepare("SELECT child,phase,json_extract(snapshot,'$.status') FROM branches JOIN runs ON arn=child WHERE parent=? ORDER BY idx")?
-        .query_map([parent],|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?
-        .collect::<rusqlite::Result<_>>()?)
+fn children(db: &Connection, run: &Run) -> Result<Vec<(String, String, String)>> {
+    let group = run
+        .fanout
+        .as_ref()
+        .and_then(|f| f.map_run.as_deref())
+        .unwrap_or_default();
+    let generation = run.fanout.as_ref().map_or(0, |f| f.generation);
+    Ok(db.prepare("SELECT child,phase,json_extract(snapshot,'$.status') FROM branches JOIN runs ON arn=child
+        WHERE parent=? AND coalesce(json_extract(snapshot,'$.map_run'),'')=? AND coalesce(json_extract(snapshot,'$.branch.generation'),0)=? ORDER BY idx")?
+        .query_map((&run.arn,group,generation),|row|Ok((row.get(0)?,row.get(1)?,row.get(2)?)))?.collect::<rusqlite::Result<_>>()?)
 }
 pub fn join(db: &Connection, run: &mut Run, state: &Value) -> Result<()> {
     let fanout = run.fanout.clone().unwrap();
-    let children = children(db, &run.arn)?;
-    if let Some((id, _, _)) = children
+    let children = children(db, run)?;
+    let config = fanout
+        .map_run
+        .as_deref()
+        .map(|id| map_run::config(db, id))
+        .transpose()?;
+    let failed = children
         .iter()
-        .find(|(_, _, status)| status == "FAILED" || status == "TIMED_OUT")
+        .filter(|(_, _, status)| matches!(status.as_str(), "FAILED" | "TIMED_OUT" | "ABORTED"))
+        .count();
+    if config
+        .as_ref()
+        .is_some_and(|config| !config.permits(failed, children.len()))
+    {
+        cancel(db, &run.arn)?;
+        map_run::finish(db, run, "FAILED")?;
+        return engine::handle_failure(
+            db,
+            run,
+            state,
+            map_run::EXCEEDED.into(),
+            "Distributed Map failure threshold exceeded".into(),
+        );
+    }
+    if config.is_none()
+        && let Some((id, _, _)) = children
+            .iter()
+            .find(|(_, _, status)| matches!(status.as_str(), "FAILED" | "TIMED_OUT" | "ABORTED"))
     {
         let failed = Run::load(db, id)?.unwrap();
         cancel(db, &run.arn)?;
@@ -195,10 +276,18 @@ pub fn join(db: &Connection, run: &mut Run, state: &Value) -> Result<()> {
             failed.cause.unwrap_or_default(),
         );
     }
-    if children.iter().all(|(_, _, status)| status == "SUCCEEDED") {
+    if children
+        .iter()
+        .all(|(_, _, status)| status == "SUCCEEDED" || (config.is_some() && status != "RUNNING"))
+    {
         let mut bytes = 0;
         let mut outputs = Vec::with_capacity(children.len());
-        for (id, _, _) in &children {
+        for (id, _, status) in &children {
+            if status != "SUCCEEDED" {
+                let child = Run::load(db, id)?.unwrap();
+                outputs.push(json!({"Error":child.error,"Cause":child.cause}));
+                continue;
+            }
             let raw: String = db.query_row(
                 "SELECT json_extract(snapshot,'$.data') FROM runs WHERE arn=?",
                 [id],
@@ -248,6 +337,7 @@ pub fn join(db: &Connection, run: &mut Run, state: &Value) -> Result<()> {
             "",
             Value::Null,
         )?;
+        map_run::finish(db, run, "SUCCEEDED")?;
         discard(db, run)?;
         return engine::exit_state(db, run, state, data, state["Next"].as_str());
     }
@@ -258,7 +348,11 @@ pub fn join(db: &Connection, run: &mut Run, state: &Value) -> Result<()> {
     for (id, _, _) in children
         .into_iter()
         .filter(|(_, phase, _)| phase == "queued")
-        .take(fanout.concurrency.saturating_sub(occupied))
+        .take(
+            config
+                .map_or(fanout.concurrency, |c| c.concurrency as usize)
+                .saturating_sub(occupied),
+        )
     {
         let mut child = Run::load(db, &id)?.unwrap();
         child.phase = if child.fanout.is_some() {
@@ -295,6 +389,7 @@ pub fn cancel(db: &Connection, parent: &str) -> Result<()> {
         let mut c = Run::load(db, &id)?.unwrap();
         if c.status == "RUNNING" {
             c.clear_task(db)?;
+            map_run::abort(db, &c.arn)?;
             c.phase = "closed".into();
             c.status = "ABORTED".into();
             c.stop = Some(now());
@@ -312,9 +407,27 @@ pub fn delete_descendants(db: &Connection, parent: &str) -> Result<()> {
 }
 
 pub fn discard(db: &Connection, parent: &mut Run) -> Result<()> {
-    if parent.fanout.take().is_some() {
-        delete_descendants(db, &parent.arn)?;
+    if let Some(group) = parent.fanout.take()
+        && group.map_run.is_none()
+    {
+        let ids=db.prepare("SELECT child FROM branches JOIN runs ON arn=child WHERE parent=?
+            AND json_extract(snapshot,'$.map_run') IS NULL AND coalesce(json_extract(snapshot,'$.branch.generation'),0)=? ORDER BY idx")?
+            .query_map((&parent.arn,group.generation),|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in ids {
+            let public: bool = db.query_row(
+                "WITH RECURSIVE tree(id) AS (
+                VALUES(?) UNION ALL SELECT child FROM branches JOIN tree ON parent=id
+                ) SELECT EXISTS(SELECT 1 FROM map_runs JOIN tree ON frame=id)",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if !public {
+                delete_descendants(db, &id)?;
+                db.execute("DELETE FROM runs WHERE arn=?", [id])?;
+            }
+        }
     }
+
     Ok(())
 }
 
@@ -322,8 +435,13 @@ pub fn resume(db: &Connection, parent: &Run) -> Result<()> {
     let Some(fanout) = &parent.fanout else {
         return Ok(());
     };
-    let mut available = fanout.concurrency;
-    for (id, _, status) in children(db, &parent.arn)? {
+    let mut available = if let Some(id) = &fanout.map_run {
+        map_run::resume(db, id)?;
+        map_run::config(db, id)?.concurrency as usize
+    } else {
+        fanout.concurrency
+    };
+    for (id, _, status) in children(db, parent)? {
         if status == "SUCCEEDED" {
             continue;
         }
@@ -335,6 +453,16 @@ pub fn resume(db: &Connection, parent: &Run) -> Result<()> {
             resume(db, &child)?;
         } else {
             child.phase = "queued".into();
+        }
+        if child.map_run.is_some() && child.last > 0 {
+            child.redrive_count += 1;
+            child.redrive_date = Some(now());
+            child.event(
+                db,
+                "ExecutionRedriven",
+                "executionRedrivenEventDetails",
+                json!({"redriveCount":child.redrive_count}),
+            )?;
         }
         child.status = "RUNNING".into();
         child.stop = None;

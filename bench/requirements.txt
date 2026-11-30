@@ -1,4 +1,5 @@
--r ../tests/requirements.txt
+boto3==1.40.72
+botocore==1.40.72
 dbos==3.7.0
 sqlalchemy==2.1.9
 temporalio==1.37.0

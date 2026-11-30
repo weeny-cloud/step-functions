@@ -1,6 +1,6 @@
 # Standard release scope
 
-The service implements 24 of the 37 operations in the AWS Step Functions CLI reference, with the request and response subsets below. [AWS CLI commands](https://docs.aws.amazon.com/cli/latest/reference/stepfunctions/)
+This page records the original Standard release, which implemented 24 of 37 CLI operations. Version 0.2 adds Activities, state testing, Distributed Map and Synchronous Express for 34 of 37 commands. [Version 0.2 operation guide](workers-map-express.md) [AWS CLI commands](https://docs.aws.amazon.com/cli/latest/reference/stepfunctions/)
 
 | Area | Operations and behavior |
 | --- | --- |
@@ -11,7 +11,7 @@ The service implements 24 of the 37 operations in the AWS Step Functions CLI ref
 | ASL | Pass, Task, Choice, Wait, Succeed, Fail, Parallel and inline Map. JSONPath uses the reference-path and Choice subset in the README. Inline Map supports ItemProcessor, legacy Iterator, ItemsPath, ItemSelector, MaxConcurrency and a local limit of 1,000 items. Parallel supports up to 40 branches. The 256 KiB state data limit and 25,000-event execution history limit apply. A fan-out cannot materialize more than 10 MiB of aggregate branch inputs or outputs. |
 | Integrations | Optimized SQS SendMessage and SQS SendMessage with task token, plus EventBridge PutEvents. Credentials and endpoints are taken from exact operator bindings. |
 
-Express, JSONata, general JSONPath queries and intrinsics, Distributed Map, tags, TestState, Activity workers, arbitrary AWS SDK integrations, AWS IAM, CloudWatch and KMS remain outside scope. History detail, error text, metadata and limits can differ from AWS beyond the AWS-recorded probes. This is a portable Standard implementation for Weeny.
+Version 0.2 still uses a JSONPath subset and operator-bound task integrations. Resource tagging, JSONata, arbitrary AWS SDK integrations, AWS IAM, CloudWatch and KMS are outside the implemented API. History detail, error text, metadata and limits can differ from AWS beyond the AWS-recorded probes. This is a portable Standard implementation for Weeny.
 
 ## Release verification
 

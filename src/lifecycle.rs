@@ -22,6 +22,9 @@ pub fn not_redrivable(run: &Run) -> Option<String> {
     if run.error.as_deref() == Some("States.Runtime") {
         return Some("Unrecoverable workflow runtime error".into());
     }
+    if run.map_run.is_some() {
+        return Some("Redrive the parent execution to resume this Map Run child".into());
+    }
     if run.deadline() <= now() {
         return Some("Execution has exceeded the maximum execution time".into());
     }

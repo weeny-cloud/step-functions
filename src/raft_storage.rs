@@ -381,6 +381,16 @@ const SNAPSHOT_TABLES: &[(&str, &str)] = &[
     ("redrive_tokens", "execution,token,time"),
     ("branches", "child,parent,idx"),
     ("dispatch_epoch", "id,term"),
+    (
+        "map_runs",
+        "arn,parent,frame,status,start,stop,settings,redrive_count,redrive_date",
+    ),
+    ("express_machines", "machine"),
+    ("activities", "arn,name,created"),
+    (
+        "activity_tasks",
+        "execution,activity,input,timeout,heartbeat,queued",
+    ),
 ];
 
 impl RaftSnapshotBuilder<TypeConfig> for Storage {
@@ -453,6 +463,53 @@ mod tests {
     #[test]
     fn openraft_storage_conformance() {
         Suite::test_all(Builder).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_previous_snapshot_without_new_feature_tables() {
+        use tokio::io::AsyncWriteExt;
+
+        let (_dir, mut store, _) = Builder.build().await.unwrap();
+        let mut tables = serde_json::Map::new();
+        for (name, _) in SNAPSHOT_TABLES
+            .iter()
+            .take_while(|(name, _)| *name != "map_runs")
+        {
+            tables.insert((*name).to_owned(), serde_json::json!([]));
+        }
+        tables.insert(
+            "machines".into(),
+            serde_json::json!([["legacy", "{}", "1"]]),
+        );
+        let mut old = store.begin_receiving_snapshot().await.unwrap();
+        old.write_all(&serde_json::to_vec(&tables).unwrap())
+            .await
+            .unwrap();
+        let meta = Meta {
+            last_log_id: None,
+            last_membership: Membership::default(),
+            snapshot_id: "previous-version".into(),
+        };
+        store.install_snapshot(&meta, old).await.unwrap();
+        store
+            .run(|db, _| {
+                let count: i64 = db.query_row(
+                    "SELECT count(*) FROM machines WHERE arn='legacy'",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(count, 1);
+                for name in ["activity_tasks", "express_machines", "map_runs"] {
+                    let count: i64 =
+                        db.query_row(&format!("SELECT count(*) FROM {name}"), [], |row| {
+                            row.get(0)
+                        })?;
+                    assert_eq!(count, 0);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

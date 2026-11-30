@@ -1,0 +1,80 @@
+{
+  "schema": "sim2real-fixture/v3",
+  "id": "stepfunctions-test-state-pass-state",
+  "scenario": "test-state-pass-state",
+  "task": "TestState on a bare Pass state with a literal Result returns status SUCCEEDED and echoes the Result (not the input) as output.",
+  "metadata": {
+    "source": "behavioral-conversion",
+    "service": "stepfunctions",
+    "capture_region": "us-west-2",
+    "smithy_namespace": "com.amazonaws.sfn",
+    "smithy_model": "present"
+  },
+  "bindings": [
+    {
+      "name": "account",
+      "kind": "env"
+    },
+    {
+      "name": "region",
+      "kind": "env"
+    }
+  ],
+  "phases": [
+    {
+      "name": "task",
+      "kind": "script"
+    }
+  ],
+  "steps": [
+    {
+      "index": 1,
+      "phase": "task",
+      "service": "states",
+      "operation": "TestState",
+      "region": "us-west-2",
+      "input": {
+        "method": "POST",
+        "path": "/",
+        "headers": {
+          "X-Amz-Target": "AWSStepFunctions.TestState",
+          "Content-Type": "application/x-amz-json-1.0"
+        },
+        "body": {
+          "definition": "{\"Type\": \"Pass\", \"Result\": {\"simulated\": true}}",
+          "input": "{}"
+        }
+      },
+      "output": {
+        "status": 200,
+        "body": {
+          "output": "{\"simulated\":true}",
+          "status": "SUCCEEDED"
+        },
+        "headers": {
+          "content-type": "application/x-amz-json-1.0",
+          "content-length": "<shaped-not-asserted>"
+        }
+      },
+      "match": {
+        "mode": "golden",
+        "overrides": [
+          {
+            "path": "$headers.content-length",
+            "policy": "shape:regex:^.+$"
+          }
+        ],
+        "ignore": [
+          "$.ResponseMetadata"
+        ]
+      }
+    }
+  ],
+  "tags": [
+    "axis:happy-path",
+    "cap:c3",
+    "concern:data-plane",
+    "dp:api",
+    "plane:data"
+  ]
+}

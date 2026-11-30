@@ -41,6 +41,7 @@ def sdk(service, endpoint, key=ACCESS, secret=SECRET, **kwargs):
             read_timeout=8,
             max_pool_connections=48,
             parameter_validation=False,
+            inject_host_prefix=False,
         ),
         **kwargs,
     )
