@@ -127,12 +127,9 @@ fn failure(
     }) {
         inspect["errorDetails"] = json!({"retryIndex":index});
         if retries < rule["MaxAttempts"].as_u64().unwrap_or(3) {
-            let delay = rule["IntervalSeconds"].as_u64().unwrap_or(1) as f64
-                * rule["BackoffRate"]
-                    .as_f64()
-                    .unwrap_or(2.)
-                    .powf(retries as f64);
-            inspect["errorDetails"] = json!({"retryIndex":index,"retryBackoffIntervalSeconds":delay.min(rule["MaxDelaySeconds"].as_u64().map_or(f64::MAX,|v|v as f64))});
+            let delay = engine::retry_delay_seconds(rule, retries);
+            inspect["errorDetails"] =
+                json!({"retryIndex":index,"retryBackoffIntervalSeconds":delay});
             response["status"] = json!("RETRIABLE");
             return response;
         }
@@ -484,6 +481,7 @@ pub async fn test(app: &App, p: Value) -> Result<Value> {
                                 resource: resource.into(),
                                 claim: 0,
                                 started: now(),
+                                machine_created: None,
                                 timeout_ms: None,
                                 parameters,
                             },

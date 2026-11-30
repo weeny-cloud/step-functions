@@ -132,6 +132,7 @@ pub async fn start(app: &App, p: Value) -> Result<Value> {
         ephemeral: true,
         trace_header: None,
         entered: None,
+        machine_created: Some(target.created),
         variables: Default::default(),
     };
     run.save(&db)?;

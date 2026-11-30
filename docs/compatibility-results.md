@@ -21,5 +21,18 @@ Follow-up signed probes found two JSONata Choice differences in AWS Emulator v1.
 ## Scope and priorities
 
 - The portable starting point is Standard workflows with Activities and operator-bound SQS and EventBridge tasks. Version 0.3 also includes bounded JSONata, inline and array-backed Distributed Map, and synchronous Express. [Worker and execution guide](workers-map-express.md)
-- Remaining runtime differences include fractional retry timing and counters, redrive after some timeouts, and which executions appear after deleting and recreating a machine under the same name. These take priority over diagnostic wording.
 - AWS IAM policy evaluation, CloudWatch Logs delivery, customer-managed KMS keys, S3-backed Distributed Map, live Lambda integration, and asynchronous Express are outside the supported release scope.
+
+## Standard runtime follow-up
+
+The follow-up truncates fractional retry delays to whole seconds before capping and jitter, while preserving independent counters per retrier. Redrive renews the configured attempt timeout within the execution's original one-year lifetime. Recreating a state machine starts a fresh execution list and makes previous names reusable. Old runs remain subject to the normal history retention policy. [AWS retry handling](https://docs.aws.amazon.com/step-functions/latest/dg/concepts-error-handling.html) · [AWS redrive semantics](https://docs.aws.amazon.com/step-functions/latest/dg/redrive-executions.html)
+
+The signed follow-up run used 12 selected behavioral fixtures from the same pinned evaluation suite. Each case ran against a fresh endpoint. Weeny used its local role for IAM fixture setup. The Step Functions calls and assertions were unchanged. AWS Emulator ran in fresh ARM64 Linux containers.
+
+| Target | Passed |
+| --- | ---: |
+| Weeny v0.3.0 | 6/12 |
+| Weeny with the runtime fixes | 12/12 |
+| AWS Emulator v1.0.918 | 12/12 |
+
+The six previously failing checks cover fractional retry delays, independent retrier backoff, timed-out execution redrive, listings and execution details after recreation, and `PENDING_REDRIVE` validation on a qualified machine ARN. [Pinned behavioral fixtures](https://github.com/aws/aws-emulator-evaluation-suite/tree/5861b9208a1a9c5665cd634c68f00fb562bc7088/behavioral/stepfunctions)

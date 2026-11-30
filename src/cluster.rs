@@ -101,6 +101,7 @@ impl Cluster {
         let command = Command {
             timestamp: store::now(),
             nonce: uuid::Uuid::new_v4(),
+            standard_runtime: true,
             action,
         };
         Ok(self.raft.client_write(command).await?.data)
@@ -410,6 +411,9 @@ impl Database {
 pub struct Command {
     timestamp: i64,
     nonce: Uuid,
+    // Commands committed by v0.3.0 retain their original runtime semantics on replay.
+    #[serde(default)]
+    standard_runtime: bool,
     action: Action,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,7 +443,13 @@ pub fn apply(
     command: Command,
     term: u64,
 ) -> Result<Answer> {
-    store::with_command(command.timestamp, command.nonce, || match command.action {
+    let Command {
+        timestamp,
+        nonce,
+        standard_runtime,
+        action,
+    } = command;
+    store::with_command(timestamp, nonce, standard_runtime, || match action {
         Action::Api { operation, payload } => {
             let save = db.savepoint()?;
             match api::apply(cfg, &save, &operation, &payload) {
@@ -488,4 +498,73 @@ pub fn migrate(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS dispatch_epoch(id INTEGER PRIMARY KEY,term INTEGER NOT NULL);",
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Run;
+    use serde_json::json;
+
+    #[test]
+    fn a_recreated_machine_can_reuse_a_name_in_the_same_clock_tick() -> Result<()> {
+        let cfg: Config = serde_json::from_value(json!({
+            "listen":"127.0.0.1:8620", "region":"us-east-1", "account_id":"000000000000",
+            "role_arn":"arn:aws:iam::000000000000:role/workflow",
+            "access_key":"fixture", "secret_key":"fixture"
+        }))?;
+        let mut db = Connection::open_in_memory()?;
+        store::init(&db)?;
+        let machine = "arn:aws:states:us-east-1:000000000000:stateMachine:reused";
+        let execution = "arn:aws:states:us-east-1:000000000000:execution:reused:same";
+        let create = json!({"name":"reused", "roleArn":cfg.role_arn,
+            "definition":json!({"StartAt":"Done","States":{"Done":{"Type":"Succeed"}}}).to_string()});
+        let start = json!({"stateMachineArn":machine, "name":"same"});
+        let mut tx = db.transaction()?;
+        let mut command = |op, payload: Value, current| -> Result<Value> {
+            let mut wire = json!({"timestamp":1000, "nonce":Uuid::new_v4(),
+                "action":{"Api":{"operation":op, "payload":payload}}});
+            if current {
+                wire["standard_runtime"] = json!(true);
+            }
+            let answer = apply(&mut tx, &cfg, serde_json::from_value(wire)?, 1)?;
+            match answer {
+                Answer::Api(result) => Ok(result),
+                Answer::Rejected(code, message, _) => anyhow::bail!("{code}: {message}"),
+                _ => anyhow::bail!("expected an API result"),
+            }
+        };
+        command("CreateStateMachine", create.clone(), false)?;
+        command("StartExecution", start.clone(), false)?;
+        command("StopExecution", json!({"executionArn":execution}), false)?;
+        command(
+            "DeleteStateMachine",
+            json!({"stateMachineArn":machine}),
+            false,
+        )?;
+        command("CreateStateMachine", create, true)?;
+        assert!(Run::load_current(&tx, execution)?.is_none());
+        assert!(
+            Run::load(&tx, execution)?
+                .unwrap()
+                .machine_created
+                .is_none()
+        );
+
+        let mut wire = json!({"timestamp":1000, "nonce":Uuid::new_v4(),
+            "action":{"Api":{"operation":"StartExecution", "payload":start}}});
+        let historical = apply(&mut tx, &cfg, serde_json::from_value(wire.clone())?, 1)?;
+        assert!(
+            matches!(historical, Answer::Rejected(code, _, _) if code == "ExecutionAlreadyExists")
+        );
+        wire["standard_runtime"] = json!(true);
+        let answer = apply(&mut tx, &cfg, serde_json::from_value(wire)?, 1)?;
+        assert!(matches!(answer, Answer::Api(_)));
+        let run = Run::load_current(&tx, execution)?.unwrap();
+        assert_eq!(
+            (run.start, run.machine_created, run.last),
+            (1000, Some(1001), 1)
+        );
+        Ok(())
+    }
 }

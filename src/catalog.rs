@@ -205,11 +205,33 @@ pub fn create(app: &Config, db: &Connection, app_arn: &str, raw: &str) -> Result
             if e.downcast_ref::<crate::api::ApiError>()
                 .is_some_and(|e| e.0 == "StateMachineDoesNotExist") =>
         {
-            let epoch = now();
+            let mut epoch = now();
             let exists = db.execute(
                 "INSERT INTO machines VALUES(?,?,?) ON CONFLICT(arn) DO NOTHING",
                 params![app_arn, raw, epoch],
             )? == 0;
+            if exists && crate::store::standard_runtime() {
+                let previous = db.query_row(
+                    "SELECT coalesce(h.created_override,m.created) FROM machines m
+                     LEFT JOIN machine_heads h ON h.machine=m.arn WHERE m.arn=?",
+                    [app_arn],
+                    |r| r.get::<_, i64>(0),
+                )?;
+                // Older snapshots identify their machine by the execution's start time.
+                let last_legacy_start = db.query_row(
+                    "SELECT max(json_extract(snapshot,'$.start')) FROM runs
+                     WHERE json_extract(snapshot,'$.machine')=?
+                     AND json_extract(snapshot,'$.machine_created') IS NULL",
+                    [app_arn],
+                    |r| r.get::<_, Option<i64>>(0),
+                )?;
+                epoch = epoch.max(
+                    last_legacy_start
+                        .unwrap_or(previous)
+                        .max(previous)
+                        .saturating_add(1),
+                );
+            }
             if exists {
                 put_revision(db, app_arn, raw)?;
                 db.execute(
@@ -592,7 +614,7 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
         "DescribeStateMachineForExecution" => {
             fields(p, &["executionArn", "includedData"])?;
             let a = arn(app, p, "executionArn", "execution")?;
-            let run = Run::load(db, a)?.ok_or_else(|| missing_execution(a))?;
+            let run = Run::load_current(db, a)?.ok_or_else(|| missing_execution(a))?;
             let original: i64 = db.query_row(
                 "SELECT created FROM machines WHERE arn=?",
                 [&run.machine],
@@ -663,17 +685,17 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                     "nextToken",
                 ],
             )?;
-            let (requested, base, scope, map) = if p.get("mapRunArn").is_some() {
+            let (requested, base, scope, map, created) = if p.get("mapRunArn").is_some() {
                 if p.get("stateMachineArn").is_some() {
                     bail!(invalid("use one of mapRunArn or stateMachineArn"));
                 }
                 let map = string(p, "mapRunArn")?;
                 crate::map_run::lookup(app, db, map)?;
-                ("", "", "", map)
+                ("", "", "", map, 0)
             } else {
                 let requested = string(p, "stateMachineArn")?;
                 let (base, qualifier) = base_arn(app, requested)?;
-                machine(db, base)?;
+                let (_, created) = machine(db, base)?;
                 if crate::express::machine_type(db, base)? == "EXPRESS" {
                     bail!(err(
                         "StateMachineTypeNotSupported",
@@ -685,7 +707,7 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                     Some(q) if q.bytes().all(|c| c.is_ascii_digit()) => "version",
                     _ => "alias",
                 };
-                (requested, base, scope, "")
+                (requested, base, scope, "", created)
             };
             let status = optional_text(p, "statusFilter", 32)?.unwrap_or("");
             if !matches!(
@@ -701,6 +723,11 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
                     "1 validation error detected: Value '{status}' at 'statusFilter' failed to satisfy constraint: Member must satisfy enum value set: [SUCCEEDED, TIMED_OUT, PENDING_REDRIVE, ABORTED, RUNNING, FAILED]"
                 )));
             }
+            if map.is_empty() && status == "PENDING_REDRIVE" {
+                bail!(invalid(
+                    "StatusFilter of PENDING_REDRIVE cannot be applied to ListExecutions call with StateMachine ARN"
+                ));
+            }
             let redrive = optional_text(p, "redriveFilter", 32)?.unwrap_or("");
             if !redrive.is_empty()
                 && (map.is_empty() || !matches!(redrive, "REDRIVEN" | "NOT_REDRIVEN"))
@@ -712,10 +739,12 @@ pub fn apply(app: &Config, db: &Connection, op: &str, p: &Value) -> Result<Value
             list_page(db,app,op,p,("executions","WITH filtered AS (
                 SELECT snapshot,printf('%020d:',9999999999999999-coalesce(json_extract(snapshot,'$.stop'),json_extract(snapshot,'$.redrive_date'),json_extract(snapshot,'$.start')))||arn AS cursor
                 FROM runs WHERE ((?!='' AND json_extract(snapshot,'$.map_run')=? AND phase!='queued') OR
-                (?='' AND json_extract(snapshot,'$.branch') IS NULL AND json_extract(snapshot,'$.machine')=? AND (?='' OR json_extract(snapshot,'$.'||?)=?)))
+                (?='' AND json_extract(snapshot,'$.branch') IS NULL AND json_extract(snapshot,'$.machine')=?
+                AND coalesce(json_extract(snapshot,'$.machine_created')=?,json_extract(snapshot,'$.start')>=?)
+                AND (?='' OR json_extract(snapshot,'$.'||?)=?)))
                 AND (?='' OR json_extract(snapshot,'$.status')=?)
                 AND (?='' OR (?='REDRIVEN')=(coalesce(json_extract(snapshot,'$.redrive_count'),0)>0)))
-                SELECT cursor,snapshot FROM filtered WHERE cursor>? ORDER BY cursor LIMIT ?"), &[&map,&map,&map,&base,&scope,&scope,&requested,&status,&status,&redrive,&redrive], |r| {
+                SELECT cursor,snapshot FROM filtered WHERE cursor>? ORDER BY cursor LIMIT ?"), &[&map,&map,&map,&base,&created,&created,&scope,&scope,&requested,&status,&status,&redrive,&redrive], |r| {
                     let raw:String=r.get(1)?;
                     let v:Value=serde_json::from_str(&raw).map_err(|e|rusqlite::Error::FromSqlConversionFailure(1,rusqlite::types::Type::Text,Box::new(e)))?;
                     let mut out=json!({"executionArn":v["arn"],"stateMachineArn":v["machine"],"name":v["name"],"status":v["status"],"startDate":seconds(v["start"].as_i64().unwrap()),"redriveCount":v["redrive_count"].as_u64().unwrap_or(0)});

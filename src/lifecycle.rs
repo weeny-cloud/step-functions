@@ -12,35 +12,56 @@ const REDRIVE_WINDOW: i64 = 14 * 86_400_000;
 const TOKEN_WINDOW: i64 = 15 * 60_000;
 const HISTORY_RETENTION: i64 = 90 * 86_400_000;
 
-pub fn not_redrivable(run: &Run) -> Option<String> {
+pub fn not_redrivable(db: &Connection, run: &Run, time: i64) -> Result<Option<String>> {
+    let standard_runtime = crate::store::standard_runtime();
+    if standard_runtime {
+        let deleting = db
+            .query_row(
+                "SELECT deleted FROM machine_heads WHERE machine=?",
+                [&run.machine],
+                |r| r.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if deleting {
+            return Ok(Some("State machine is in DELETING status".into()));
+        }
+    }
     if matches!(run.status.as_str(), "RUNNING" | "SUCCEEDED") {
-        return Some(format!(
+        return Ok(Some(format!(
             "Execution is {} and cannot be redriven",
             run.status
-        ));
+        )));
     }
     if run.error.as_deref() == Some("States.Runtime") {
-        return Some("Unrecoverable workflow runtime error".into());
+        return Ok(Some("Unrecoverable workflow runtime error".into()));
     }
     if run.map_run.is_some() {
-        return Some("Redrive the parent execution to resume this Map Run child".into());
+        return Ok(Some(
+            "Redrive the parent execution to resume this Map Run child".into(),
+        ));
     }
-    if run.deadline() <= now() {
-        return Some("Execution has exceeded the maximum execution time".into());
+    if !standard_runtime && run.deadline() <= time {
+        return Ok(Some(
+            "Execution has exceeded the maximum execution time".into(),
+        ));
     }
-    if run.stop.is_none_or(|t| t <= now() - REDRIVE_WINDOW) {
-        return Some("Execution redrivable period exceeded".into());
+    if standard_runtime && run.maximum_deadline() <= time {
+        return Ok(Some("Execution has exceeded the max execution time".into()));
+    }
+    if run.stop.is_none_or(|t| t <= time - REDRIVE_WINDOW) {
+        return Ok(Some("Execution redrivable period exceeded".into()));
     }
     if run.last >= 24999 {
-        return Some("Execution history event limit exceeded".into());
+        return Ok(Some("Execution history event limit exceeded".into()));
     }
-    None
+    Ok(None)
 }
 
 pub fn redrive(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
     fields(p, &["executionArn", "clientToken"])?;
     let arn = arn(cfg, p, "executionArn", "execution")?;
-    let mut run = Run::load(db, arn)?.ok_or_else(|| missing_execution(arn))?;
+    let mut run = Run::load_current(db, arn)?.ok_or_else(|| missing_execution(arn))?;
     let token = p
         .get("clientToken")
         .map(|_| string(p, "clientToken"))
@@ -61,7 +82,7 @@ pub fn redrive(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
             return Ok(json!({"redriveDate":seconds(found)}));
         }
     }
-    if let Some(reason) = not_redrivable(&run) {
+    if let Some(reason) = not_redrivable(db, &run, time)? {
         bail!(err(
             "ExecutionNotRedrivable",
             format!("Execution {arn} invalid for redrive as: {reason}")
@@ -82,16 +103,20 @@ pub fn redrive(cfg: &Config, db: &Connection, p: &Value) -> Result<Value> {
         "ready"
     }
     .into();
-    fanout::resume(db, &run)?;
+    if crate::store::standard_runtime() {
+        run.restart_deadline(&def, time, None);
+    }
+    fanout::resume(db, &run, &def, time)?;
     run.due = time;
     run.retries.clear();
     run.redrive_count += 1;
     run.redrive_date = Some(time);
-    run.event(
+    run.event_at(
         db,
         "ExecutionRedriven",
         "executionRedrivenEventDetails",
         json!({"redriveCount":run.redrive_count}),
+        time,
     )?;
     run.save(db)?;
     if let Some(token) = token {

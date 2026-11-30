@@ -94,7 +94,7 @@ class Catalog(unittest.TestCase):
         runs = s.client.list_executions(stateMachineArn=a, statusFilter="SUCCEEDED")[
             "executions"
         ]
-        self.assertEqual({run["name"] for run in runs}, {"old", "new", "recreated"})
+        self.assertEqual({run["name"] for run in runs}, {"recreated"})
 
     def test_revision_and_alias_routing(self):
         s = self.s

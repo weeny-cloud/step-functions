@@ -12,6 +12,8 @@ pub struct Call {
     pub machine: String,
     pub execution_id: String,
     pub started: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine_created: Option<i64>,
     pub timeout_ms: Option<u64>,
 }
 pub type Outcome = Result<Value, (String, String)>;

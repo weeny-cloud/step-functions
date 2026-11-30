@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Truncate fractional retry backoff to whole seconds and renew the configured execution timeout on redrive.
+- Isolate execution history by state machine incarnation and allow execution names to be reused after the machine is recreated.
+
 ## 0.3.0
 
 - Preserve JSONata Choice passthrough and match execution behavior for JSONata Fail and Catch in TestState. Reserve nesting space for assigned variables in persisted execution records.

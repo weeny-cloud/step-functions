@@ -189,19 +189,24 @@ pub fn start(
             }),
             fanout: None,
             map_run: map_run.clone(),
-            deadline_ms: doc["TimeoutSeconds"]
-                .as_i64()
-                .map(|seconds| run.deadline().min(time + seconds * 1000))
-                .or(run.deadline_ms),
+            deadline_ms: None,
             ephemeral: run.ephemeral,
             trace_header: run.trace_header.clone(),
             entered: None,
+            machine_created: run.machine_created,
             variables: if map_run.is_some() {
                 Default::default()
             } else {
                 run.variables.clone()
             },
         };
+        let parent_deadline = if !crate::store::standard_runtime() && doc["TimeoutSeconds"].is_i64()
+        {
+            Some(run.deadline())
+        } else {
+            run.deadline_ms
+        };
+        child.restart_deadline(doc, time, parent_deadline);
         child.save(db)?;
         if child.phase == "ready" {
             iteration_started(db, &mut child)?;
@@ -394,8 +399,12 @@ pub fn join(db: &Connection, run: &mut Run, state: &Value) -> Result<()> {
             "ready"
         }
         .into();
-        child.due = now();
-        resume(db, &child)?;
+        let time = now();
+        child.due = time;
+        if child.fanout.is_some() {
+            let definition = serde_json::from_str(&child.definition(db)?)?;
+            resume(db, &child, &definition, time)?;
+        }
         iteration_started(db, &mut child)?;
         child.save(db)?;
     }
@@ -464,12 +473,12 @@ pub fn discard(db: &Connection, parent: &mut Run) -> Result<()> {
     Ok(())
 }
 
-pub fn resume(db: &Connection, parent: &Run) -> Result<()> {
+pub fn resume(db: &Connection, parent: &Run, definition: &Value, time: i64) -> Result<()> {
     let Some(fanout) = &parent.fanout else {
         return Ok(());
     };
     let mut available = if let Some(id) = &fanout.map_run {
-        map_run::resume(db, id)?;
+        map_run::resume(db, id, time)?;
         map_run::config(db, id)?.concurrency as usize
     } else {
         fanout.concurrency
@@ -479,22 +488,30 @@ pub fn resume(db: &Connection, parent: &Run) -> Result<()> {
             continue;
         }
         let mut child = Run::load(db, &id)?.unwrap();
+        if crate::store::standard_runtime() {
+            child.restart_deadline(
+                scope(definition, child.branch.as_ref()),
+                time,
+                parent.deadline_ms,
+            );
+        }
         let has_children = child.fanout.is_some();
         if available > 0 {
             available -= 1;
             child.phase = if has_children { "join" } else { "ready" }.into();
-            resume(db, &child)?;
+            resume(db, &child, definition, time)?;
         } else {
             child.phase = "queued".into();
         }
         if child.map_run.is_some() && child.last > 0 {
             child.redrive_count += 1;
-            child.redrive_date = Some(now());
-            child.event(
+            child.redrive_date = Some(time);
+            child.event_at(
                 db,
                 "ExecutionRedriven",
                 "executionRedrivenEventDetails",
                 json!({"redriveCount":child.redrive_count}),
+                time,
             )?;
         }
         child.status = "RUNNING".into();
@@ -502,7 +519,7 @@ pub fn resume(db: &Connection, parent: &Run) -> Result<()> {
         child.error = None;
         child.cause = None;
         child.retries.clear();
-        child.due = now();
+        child.due = time;
         child.save(db)?;
     }
     Ok(())
