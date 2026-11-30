@@ -1,13 +1,28 @@
 name: Linux verification
-on: [pull_request, workflow_dispatch]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   standard:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm]
+        include:
+          - os: ubuntu-24.04
+            arch: amd64
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            target: aarch64-unknown-linux-gnu
     runs-on: ${{ matrix.os }}
+    env:
+      WORKFLOW_BIN: target/release/weeny-step-functions
     steps:
       - uses: actions/checkout@v4
       - name: Verify locked Rust build
@@ -16,17 +31,20 @@ jobs:
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
           cargo build --locked --release
-      - name: Exercise signed SDK and recovery
-        env:
-          WORKFLOW_BIN: target/release/weeny-step-functions
+      - name: Exercise signed CLI, SDK and process recovery
         run: |
+          aws --version
           python3 -m venv "$RUNNER_TEMP/sdk"
           "$RUNNER_TEMP/sdk/bin/pip" install -r tests/requirements.txt
           "$RUNNER_TEMP/sdk/bin/python" -m unittest discover -s tests -v
           "$RUNNER_TEMP/sdk/bin/python" tests/compare.py --check
-      - name: Build reference services and run the scheduled receipt
+      - name: Exercise three Linux network namespaces
         env:
-          WORKFLOW_BIN: target/release/weeny-step-functions
+          WORKFLOW_CLUSTER_IMAGE: ubuntu:24.04
+        run: |
+          "$RUNNER_TEMP/sdk/bin/python" -m unittest discover -s tests -p test_cluster.py -v
+          "$RUNNER_TEMP/sdk/bin/python" tests/disk_full.py --image "$WORKFLOW_CLUSTER_IMAGE"
+      - name: Build reference services and run the scheduled receipt
         run: |
           export CARGO_TARGET_DIR="$RUNNER_TEMP/reference-build"
           while read -r service revision; do
@@ -37,3 +55,16 @@ jobs:
             cargo build --manifest-path "$source_dir/Cargo.toml" --locked --release
           done < tests/reference-revisions.txt
           "$RUNNER_TEMP/sdk/bin/python" tests/stack.py --bin-dir "$CARGO_TARGET_DIR/release"
+      - name: Package the Linux distribution
+        run: |
+          python3 packaging/archive.py --binary "$WORKFLOW_BIN" --target ${{ matrix.target }} \
+            --output "dist/weeny-step-functions-linux-${{ matrix.arch }}.tar.gz"
+          cd dist
+          sha256sum -c *.sha256
+          tar -xvf "weeny-step-functions-linux-${{ matrix.arch }}.tar.gz" weeny-step-functions
+          ./weeny-step-functions --version
+          rm weeny-step-functions
+      - uses: actions/upload-artifact@v4
+        with:
+          name: weeny-step-functions-linux-${{ matrix.arch }}
+          path: dist/

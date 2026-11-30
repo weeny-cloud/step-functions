@@ -11,7 +11,7 @@ Five pinned AWS evaluation fixtures supplied 25 Step Functions requests per endp
 | Source of difference | Observed result |
 | --- | --- |
 | Emulator versus AWS fixture expectations | 24 of 25 requests matched. The emulator returned HTTP 200 for a definition containing `aws-sdk:sqs:noSuchOperation`. The upstream probe expects HTTP 400 with `InvalidDefinition`; the published emulator release score records the same mismatch. |
-| Weeny versus AWS fixture expectations | 23 of 25 requests matched all compared fields. Weeny returned the expected HTTP status and error code in all 25. Its invalid-task diagnostic names the unsupported Task resource more briefly. An aborted execution reports `NOT_REDRIVABLE` with a local reason because this service has no redrive operation. AWS reports `REDRIVABLE`. |
+| Weeny versus AWS fixture expectations | 24 of 25 requests matched all compared fields. Weeny returned the expected HTTP status and error code in all 25. Its invalid-task diagnostic names the unsupported Task resource more briefly. The Standard release now also matches the recorded `REDRIVABLE` status for an aborted execution. |
 | Weeny versus emulator integration output | Both sent the receipt and event with matching business data. The emulator included `SdkHttpMetadata` and `SdkResponseMetadata` in the successful SQS result. Weeny exposes the SQS service response fields. |
 | JSONPath failures | A missing Task parameter path produced `States.Runtime` on both systems, consistent with AWS's recorded missing-parameter example. For a Pass writing `$.score` into a scalar input, the emulator reported `States.ReferencePathConflict`. Weeny uses the ASL-specified `States.ResultPathMatchFailure`. The scalar-merge comparison has no paired live AWS observation. |
 

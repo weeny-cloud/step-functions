@@ -102,10 +102,7 @@
       "fixture": "sfn-start-execution-idempotent-while-running",
       "step": 10,
       "operation": "DescribeExecution",
-      "differences": [
-        "$.redriveStatus: value differs",
-        "$.redriveStatusReason: extra"
-      ]
+      "differences": []
     },
     {
       "fixture": "sfn-start-execution-idempotent-while-running",

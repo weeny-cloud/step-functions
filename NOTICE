@@ -1,0 +1,3 @@
+Portions of the SigV4 implementation were adapted from Weeny EventBridge.
+The Raft transport, storage and snapshot format were adapted from Weeny Scheduler.
+Both projects are distributed under the MIT license. See LICENSE.

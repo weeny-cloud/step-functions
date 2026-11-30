@@ -1,13 +1,18 @@
 use crate::{App, Binding, asl, auth};
 use anyhow::{Result, anyhow, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Call {
     pub execution: String,
     pub claim: i64,
     pub resource: String,
     pub parameters: Value,
     pub machine: String,
+    pub execution_id: String,
+    pub started: i64,
+    pub timeout_ms: Option<u64>,
 }
 pub type Outcome = Result<Value, (String, String)>;
 fn prepare<'a>(
@@ -15,7 +20,7 @@ fn prepare<'a>(
     call: &Call,
 ) -> Result<(&'a Binding, &'static str, &'static str, Value)> {
     let mut p = call.parameters.clone();
-    if call.resource == asl::SQS {
+    if matches!(call.resource.as_str(), asl::SQS | asl::SQS_CALLBACK) {
         let queue = asl::string(&p, "QueueUrl")?;
         let b = app
             .cfg
@@ -60,7 +65,7 @@ fn prepare<'a>(
                 .or_insert(json!([]))
                 .as_array_mut()
                 .ok_or_else(|| anyhow!("invalid Resources"))?;
-            r.extend([json!(call.execution), json!(call.machine)]);
+            r.extend([json!(call.execution_id), json!(call.machine)]);
         }
         Ok((binding.unwrap(), "events", "AWSEvents.PutEvents", p))
     }
@@ -80,20 +85,17 @@ pub async fn send(app: &App, call: &Call) -> Outcome {
             "destination may have accepted this attempt",
         )
     };
-    let mut resp = app
-        .http
-        .post(url)
-        .headers(headers)
-        .body(body)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_connect() {
-                error("Weeny.ConnectionError", "connection failed")
-            } else {
-                ambiguous()
-            }
-        })?;
+    let mut request = app.http.post(url).headers(headers).body(body);
+    if let Some(timeout) = call.timeout_ms {
+        request = request.timeout(std::time::Duration::from_millis(timeout.min(8000)));
+    }
+    let mut resp = request.send().await.map_err(|e| {
+        if e.is_connect() {
+            error("Weeny.ConnectionError", "connection failed")
+        } else {
+            ambiguous()
+        }
+    })?;
     let status = resp.status();
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|_| ambiguous())? {

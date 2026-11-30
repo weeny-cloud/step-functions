@@ -1,6 +1,7 @@
 //! Deliberately bounded JSONPath dialect. The validator and interpreter share the path grammar.
 use anyhow::{Result, anyhow, bail, ensure};
 use serde_json::{Value, json};
+pub const SQS_CALLBACK: &str = "arn:aws:states:::sqs:sendMessage.waitForTaskToken";
 pub const SQS: &str = "arn:aws:states:::sqs:sendMessage";
 pub const EVENTS: &str = "arn:aws:states:::events:putEvents";
 pub fn string<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
@@ -281,6 +282,8 @@ fn validate_handlers(s: &Value, k: &str, states: &serde_json::Map<String, Value>
                     "IntervalSeconds",
                     "MaxAttempts",
                     "BackoffRate",
+                    "MaxDelaySeconds",
+                    "JitterStrategy",
                 ]
             } else {
                 &["ErrorEquals", "Next", "ResultPath"]
@@ -307,13 +310,23 @@ fn validate_handlers(s: &Value, k: &str, states: &serde_json::Map<String, Value>
             );
             validate_path(h, "ResultPath")?;
         } else {
-            for (key, min) in [("IntervalSeconds", 1), ("MaxAttempts", 0)] {
+            for (key, min) in [
+                ("IntervalSeconds", 1),
+                ("MaxAttempts", 0),
+                ("MaxDelaySeconds", 1),
+            ] {
                 if let Some(v) = h.get(key) {
                     ensure!(
                         v.as_u64().is_some_and(|n| (min..=99999999).contains(&n)),
                         "invalid {key}"
                     );
                 }
+            }
+            if let Some(v) = h.get("JitterStrategy") {
+                ensure!(
+                    matches!(v.as_str(), Some("FULL" | "NONE")),
+                    "invalid JitterStrategy"
+                );
             }
             if let Some(v) = h.get("BackoffRate") {
                 ensure!(v.as_f64().is_some_and(|n| n >= 1.0), "invalid BackoffRate")
@@ -356,7 +369,7 @@ pub fn validate(d: &Value) -> Result<()> {
         if ty != "Fail" {
             keys.extend(["InputPath", "OutputPath"]);
         }
-        if matches!(ty, "Task" | "Pass" | "Wait") {
+        if matches!(ty, "Task" | "Pass" | "Wait" | "Parallel" | "Map") {
             keys.extend(["Next", "End"]);
             ensure!(
                 s.get("End").is_none_or(|v| v == true)
@@ -380,13 +393,100 @@ pub fn validate(d: &Value) -> Result<()> {
                     "ResultPath",
                     "Retry",
                     "Catch",
+                    "TimeoutSeconds",
+                    "TimeoutSecondsPath",
+                    "HeartbeatSeconds",
+                    "HeartbeatSecondsPath",
                 ]);
                 ensure!(
-                    matches!(string(s, "Resource")?, SQS | EVENTS),
+                    matches!(string(s, "Resource")?, SQS | SQS_CALLBACK | EVENTS),
                     "unsupported Task resource"
                 );
+                for (fixed, path) in [
+                    ("TimeoutSeconds", "TimeoutSecondsPath"),
+                    ("HeartbeatSeconds", "HeartbeatSecondsPath"),
+                ] {
+                    ensure!(
+                        !(s.get(fixed).is_some() && s.get(path).is_some()),
+                        "conflicting {fixed} fields"
+                    );
+                    if let Some(v) = s.get(fixed) {
+                        ensure!(
+                            v.as_u64().is_some_and(|n| (1..=31_536_000).contains(&n)),
+                            "invalid {fixed}"
+                        );
+                    }
+                    if s.get(path).is_some() {
+                        parts(string(s, path)?)?;
+                    }
+                }
+                if s.get("HeartbeatSeconds").is_some() || s.get("HeartbeatSecondsPath").is_some() {
+                    ensure!(
+                        s["Resource"] == SQS_CALLBACK,
+                        "heartbeats require a callback task"
+                    );
+                }
+                if let (Some(heartbeat), Some(timeout)) =
+                    (s["HeartbeatSeconds"].as_u64(), s["TimeoutSeconds"].as_u64())
+                {
+                    ensure!(
+                        heartbeat < timeout,
+                        "HeartbeatSeconds must be less than TimeoutSeconds"
+                    );
+                }
                 for k in ["Retry", "Catch"] {
                     validate_handlers(s, k, states)?;
+                }
+            }
+            "Parallel" | "Map" => {
+                keys.extend(["ResultSelector", "ResultPath", "Retry", "Catch"]);
+                for k in ["Retry", "Catch"] {
+                    validate_handlers(s, k, states)?;
+                }
+                if ty == "Parallel" {
+                    keys.extend(["Branches", "Parameters"]);
+                    let branches = s["Branches"]
+                        .as_array()
+                        .filter(|a| (1..=40).contains(&a.len()))
+                        .ok_or_else(|| anyhow!("requires 1 to 40 branches"))?;
+                    for branch in branches {
+                        validate(branch)?;
+                    }
+                } else {
+                    keys.extend([
+                        "ItemProcessor",
+                        "Iterator",
+                        "ItemsPath",
+                        "ItemSelector",
+                        "Parameters",
+                        "MaxConcurrency",
+                    ]);
+                    ensure!(
+                        s.get("ItemProcessor").is_some() != s.get("Iterator").is_some(),
+                        "requires one ItemProcessor or Iterator"
+                    );
+                    ensure!(
+                        !(s.get("ItemSelector").is_some() && s.get("Parameters").is_some()),
+                        "ItemSelector and Parameters conflict"
+                    );
+                    let mut processor = s.get("ItemProcessor").unwrap_or(&s["Iterator"]).clone();
+                    let object = processor
+                        .as_object_mut()
+                        .ok_or_else(|| anyhow!("invalid Map processor"))?;
+                    if let Some(config) = object.remove("ProcessorConfig") {
+                        fields(&config, &["Mode"])?;
+                        ensure!(config["Mode"] == "INLINE", "requires inline Map");
+                    }
+                    validate(&processor)?;
+                    if s.get("ItemsPath").is_some() {
+                        parts(string(s, "ItemsPath")?)?;
+                    }
+                    if let Some(v) = s.get("MaxConcurrency") {
+                        ensure!(
+                            v.as_u64().is_some_and(|n| n <= 40),
+                            "MaxConcurrency must be between 0 and 40"
+                        );
+                    }
                 }
             }
             "Pass" => {
@@ -452,7 +552,7 @@ pub fn validate(d: &Value) -> Result<()> {
         for k in ["InputPath", "OutputPath", "ResultPath"] {
             validate_path(s, k)?;
         }
-        for k in ["Parameters", "ResultSelector"] {
+        for k in ["Parameters", "ResultSelector", "ItemSelector"] {
             if let Some(v) = s.get(k) {
                 ensure!(v.is_object(), "expected object {k}");
                 template(v, None, &Value::Null)?;

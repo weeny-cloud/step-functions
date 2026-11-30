@@ -1,6 +1,6 @@
 # Weeny Step Functions
 
-Run durable, named workflows on a single Weeny instance using the AWS Step Functions SDK and JSONPath Amazon States Language. The server is one Rust process with a SQLite database on a persistent volume. It supports Standard workflows with Pass, Choice, Wait, Task, Succeed and Fail.
+Run durable, named Standard workflows through the AWS Step Functions CLI or SDK and JSONPath Amazon States Language. Run one SQLite-backed Weeny instance or three Raft voters. The engine supports all eight state types in its JSONPath subset, including Parallel and inline Map. [Compatibility](docs/standard-release.md) · [Operations](docs/operations.md)
 
 ## Run a workflow
 
@@ -64,20 +64,22 @@ The API acknowledges a start after the run and its first history event commit. S
 
 Before a Task sends anything it commits a dispatch record. A process death anywhere between that commit and the result commit produces `Weeny.AmbiguousTask` on recovery. A lost response, a downstream 5xx, or an unreadable success response can also produce this error. A connection failure produces `Weeny.ConnectionError`. Each application-level retry creates a new durable attempt. HTTP retries and redirects are disabled. The request timeout is eight seconds. A nonzero EventBridge failed-entry count raises `EventBridge.FailedEntry` and an ASL retry resends the entire batch. Use a stable business ID or FIFO deduplication where duplicate effects matter.
 
-For Weeny, run one always-on process with its own persistent directory. While suspended it cannot dispatch or wake itself. Overdue waits and retries resume when the process starts. For a cold backup, stop the process and copy the entire data directory, including any WAL files. Restore to a single owner with the same region, account and role. The database contains workflow data in plaintext. Use filesystem permissions, encrypted storage as needed, and a TLS reverse proxy for remote clients. A trusted operator controls both binding endpoints and credentials.
+Run one always-on process with its own persistent directory or three voting members with Raft. Two voters form a quorum. The elected leader applies state transitions and dispatches tasks. [Linux installation, health, failover and backups](docs/operations.md)
+
+For standalone mode, run one process per directory. While suspended it cannot dispatch or wake itself. Overdue waits and retries resume when the process starts. The stopped service can export a consistent SQLite backup and restore it into a fresh directory. The database contains workflow data in plaintext. Use filesystem permissions, encrypted storage as needed, and a TLS reverse proxy for remote clients. A trusted operator controls both binding endpoints and credentials.
 
 ## Compatibility
 
 | Area | Implemented slice |
 | --- | --- |
-| API | CreateStateMachine, DescribeStateMachine, StartExecution, DescribeExecution, StopExecution, GetExecutionHistory. SigV4, JSON 1.0, one region, account, principal and bound role. Definitions are immutable. |
-| JSONPath | Root, simple dot members, quoted bracket members and nonnegative array indexes. InputPath, Parameters, ResultSelector, ResultPath and OutputPath on applicable states. Null path behavior, nested templates and the context paths Execution.Id, Execution.Name, StateMachine.Id, State.Name and State.RetryCount. |
+| API | 24 Standard CLI operations covering machine and execution lifecycle, versions, aliases, redrive and callbacks. SigV4, JSON 1.0, one region, account, principal and bound role. Executions use the immutable definition revision selected at start. |
+| JSONPath | Root, simple dot members, quoted bracket members and nonnegative array indexes. InputPath, Parameters, ResultSelector, ResultPath and OutputPath on applicable states. Null path behavior, nested templates and context paths for execution, machine, state, retry count, Map item and callback token. |
 | Choice and Wait | StringEquals, BooleanEquals, NumericEquals, NumericLessThan, NumericGreaterThan, IsPresent, IsNull, And, Or, Not and Default. Seconds, SecondsPath, Timestamp and TimestampPath. |
-| Tasks | Optimized `arn:aws:states:::sqs:sendMessage` and `arn:aws:states:::events:putEvents`. Exact configured destinations, signed requests, JSON message/detail encoding and execution/machine ARNs on outgoing events. Entries in one batch must share endpoint and credentials. |
-| Failure handling | Ordered Retry and Catch, ErrorEquals, IntervalSeconds, BackoffRate, MaxAttempts and Catch ResultPath. Retry budgets reset on each state visit. States.Runtime bypasses handlers. States.DataLimitExceeded can be named explicitly. |
+| Tasks | Optimized SQS SendMessage, SQS SendMessage with a task token, and EventBridge PutEvents. Exact configured destinations, signed requests, JSON message/detail encoding and execution/machine ARNs on outgoing events. Entries in one batch must share endpoint and credentials. |
+| Failure handling | Ordered Retry and Catch, ErrorEquals, IntervalSeconds, BackoffRate, MaxAttempts, MaxDelaySeconds, JitterStrategy and Catch ResultPath. Retry budgets reset on each state visit. States.Runtime bypasses handlers. States.DataLimitExceeded can be named explicitly. |
 | Limits | 256 KiB state data, 1 MiB definition, 25,000 history events, one-year execution deadline, JSON decoder nesting limit and up to 120 reference-path segments. History supports both orders, optional payloads and 24-hour signed pagination tokens. Pages may end early at roughly 1 MiB. |
 
-This first slice excludes Express, aliases and versions, redrive, callbacks, JSONata, intrinsics, general JSONPath queries, Map, Parallel, full IAM, CloudWatch/KMS integration, and high availability. Unsupported definition fields fail creation. Task responses expose downstream service data. Per-service error details, history details and AWS SDK response metadata have limited parity. The server retains closed executions until their names are reused. Operators must provision disk for the retained data. [Verification results and differences](docs/verification.md)
+Definitions support Parallel, inline Map and SQS task-token callbacks. The CLI lifecycle includes list, update, delete, validation, redrive, versions and aliases. The service expires closed execution history after 90 days. [Operation-by-operation coverage](docs/standard-release.md) · [Verification results and differences](docs/verification.md)
 
 ## Verification
 
@@ -91,6 +93,6 @@ python -m unittest discover -s tests -v
 python tests/compare.py --check
 ```
 
-The pull request workflow runs these checks and the four-service example on Linux ARM64 and AMD64. The repository includes the lockfile and has no publication or deployment job. [Linux workflow](.github/workflows/linux.yml)
+The pull request workflow runs signed CLI and SDK checks, cluster recovery, and the four-service example on Linux ARM64 and AMD64. It packages checksummed binaries, configurations, and a systemd service as CI artifacts. [Linux workflow](.github/workflows/linux.yml)
 
 The peer benchmark runs the same receipt workload on Weeny, Conductor OSS, DBOS and Temporal. It includes latency samples, before-and-after measurements and reproduction commands. [Performance results](docs/performance.md)
